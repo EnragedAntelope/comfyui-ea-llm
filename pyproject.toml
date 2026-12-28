@@ -1,0 +1,25 @@
+[project]
+name = "comfyui-infernix"
+description = "Enhance prompts and describe images with your own LLM server, then unload the model at once so your VRAM is free for the sampler. Works with Infernix, LM Studio, Ollama, llama.cpp, llama-swap and any OpenAI-compatible API."
+version = "0.1.0"
+license = { file = "LICENSE" }
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [] # aiohttp, numpy and Pillow come with ComfyUI
+
+[project.urls]
+Repository = "https://github.com/EnragedAntelope/comfyui-infernix"
+
+[tool.comfy]
+PublisherId = "enragedantelope"
+DisplayName = "EA LLM"
+requires-comfyui = ">=0.19.0"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["S"]

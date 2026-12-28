@@ -1,0 +1,481 @@
+"""Talks to OpenAI-compatible servers, and to each server's own unload API.
+
+No ComfyUI imports, so this file is unit-tested on its own (tests/).
+"""
+
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from urllib.parse import quote, urlsplit
+
+import aiohttp
+
+API_LABELS = {
+    "infernix": "Infernix",
+    "lmstudio": "LM Studio",
+    "ollama": "Ollama",
+    "llamacpp": "llama.cpp",
+    "llamaswap": "llama-swap",
+    "generic": "OpenAI-compatible",
+}
+DEFAULT_SERVERS = [
+    {"name": "localhost:1234", "url": "http://127.0.0.1:1234/v1"},
+    {"name": "localhost:1235", "url": "http://127.0.0.1:1235/v1"},
+    {"name": "localhost:11434", "url": "http://127.0.0.1:11434/v1"},
+    {"name": "localhost:8080", "url": "http://127.0.0.1:8080/v1"},
+]
+PROTECTED_FIELDS = {"model", "messages", "stream"}
+UNLOAD_WAIT_S = 30
+# Long enough for a big model to load from a slow disk; the user can cancel at any time.
+READ_TIMEOUT_S = 600
+
+
+class LLMError(RuntimeError):
+    """A problem the user can act on; the message is shown on the node."""
+
+
+class Cancelled(Exception):
+    """The user pressed cancel in ComfyUI."""
+
+
+# --- Server list ---------------------------------------------------------------------
+
+
+def normalize_url(url):
+    """Return a clean base URL, or raise LLMError. Plain http is only allowed on private networks."""
+    url = str(url).strip()
+    if "://" not in url:
+        url = "http://" + url
+    try:
+        parts = urlsplit(url)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise LLMError("That is not a valid server address.") from None
+    if parts.scheme not in ("http", "https") or not host:
+        raise LLMError("The server address must start with http:// or https://.")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise LLMError("Leave passwords and keys out of the server address. See 'API keys' in the README.")
+    if parts.scheme == "http" and not _is_private(host):
+        raise LLMError("Use https:// for a server on the internet, so prompts and keys are encrypted.")
+    return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/') or '/v1'}"
+
+
+def _is_private(host):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".localhost", ".home.arpa", ".ts.net"))
+    return not ip.is_global  # also covers Tailscale addresses (100.64.0.0/10)
+
+
+def load_servers(path):
+    """Read servers.json fresh each time, so edits apply without a restart."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            entries = json.load(f)["servers"]
+        return {str(e["name"]): {**e, "url": normalize_url(e["url"])} for e in entries}
+    except FileNotFoundError:
+        return {e["name"]: dict(e) for e in DEFAULT_SERVERS}
+    except (ValueError, KeyError, TypeError) as e:
+        raise LLMError(f"servers.json could not be read ({type(e).__name__}). Fix or delete {path}") from None
+
+
+def add_server(path, name, url):
+    servers = load_servers(path)
+    url = normalize_url(url)
+    name = str(name).strip()[:60]
+    if not name:
+        raise LLMError("Give the server a name.")
+    if name in servers:
+        raise LLMError(f"There is already a server named '{name}'.")
+    servers[name] = {"name": name, "url": url}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"servers": list(servers.values())}, f, indent=2)
+    os.replace(tmp, path)
+
+
+def get_server(path, name):
+    server = load_servers(path).get(name)
+    if server is None:
+        raise LLMError(f"Server '{name}' is not set up on this computer. Pick another, or add it with '+ Server'.")
+    return server
+
+
+# --- HTTP ----------------------------------------------------------------------------
+
+
+def _session(server):
+    headers = {}
+    env_name = server.get("api_key_env")
+    if env_name:
+        key = os.environ.get(env_name)
+        if not key:
+            raise LLMError(
+                f"Server '{server['name']}' needs an API key, but the environment variable {env_name} is not set."
+            )
+        headers["Authorization"] = f"Bearer {key}"
+    return aiohttp.ClientSession(
+        headers=headers,
+        read_bufsize=2**20,
+        timeout=aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=READ_TIMEOUT_S),
+    )
+
+
+async def _call(session, method, url, body=None, timeout=5):
+    """Return (status, json or None). Redirects are never followed: they could carry a prompt or key elsewhere."""
+    async with session.request(
+        method, url, json=body, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=timeout)
+    ) as r:
+        try:
+            return r.status, json.loads(await r.read())
+        except ValueError:
+            return r.status, None
+
+
+def _error_text(status, raw):
+    try:
+        err = json.loads(raw)
+        err = err.get("error", err) if isinstance(err, dict) else err
+        err = err.get("message", err) if isinstance(err, dict) else err
+    except ValueError:
+        err = raw
+    return f"HTTP {status}: {str(err).strip()[:400] or 'no details given'}"
+
+
+# --- What is this server, and what has it loaded? ----------------------------------------
+
+
+@dataclass
+class Status:
+    api: str = "generic"
+    models: list = field(default_factory=list)
+    loaded: list = field(default_factory=list)  # names as the models list spells them
+    instances: dict = field(default_factory=dict)  # LM Studio: model key -> instance ids
+
+    @property
+    def can_unload(self):
+        return self.api != "generic"
+
+    def is_loaded(self, model):
+        return _key(model) in {_key(m) for m in self.loaded}
+
+
+def _key(model):
+    return str(model).lower().removesuffix(":latest")
+
+
+async def get_status(session, server):
+    """Ask the standard model list and each product's own status route, all at once."""
+    base = server["url"]
+    root = "{0.scheme}://{0.netloc}".format(urlsplit(base))
+    urls = [base + "/models", root + "/health", root + "/api/version", root + "/api/v1/models", root + "/running"]
+    listing, *probes = await asyncio.gather(*(_call(session, "GET", u) for u in urls), return_exceptions=True)
+    if isinstance(listing, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
+        raise LLMError(f"No answer from server '{server['name']}'. Is it running?")
+    if isinstance(listing, BaseException):
+        raise listing
+    code, data = listing
+    if code in (401, 403):
+        raise LLMError(f"Server '{server['name']}' refused access (HTTP {code}). See 'API keys' in the README.")
+    entries = data.get("data") if isinstance(data, dict) else None
+    if code != 200 or not isinstance(entries, list):
+        raise LLMError(f"'{server['name']}' answered, but not with a model list (HTTP {code}). Check its address.")
+    entries = [e for e in entries if isinstance(e, dict) and e.get("id")]
+    status = Status(models=[e["id"] for e in entries if "embed" not in e["id"].lower()])
+
+    # LM Studio answers 200 with an error body on unknown routes, so look at the content, not the code.
+    health, version, lms, running = (p[1] if isinstance(p, tuple) and isinstance(p[1], dict) else {} for p in probes)
+    if "state" in health and "model" in health:
+        status.api = "infernix"
+        # "stopping" still holds the memory, so it counts as loaded.
+        gone = not health["model"] or health["state"] in ("idle", "failed")
+        status.loaded = [] if gone else [health["model"]]
+    elif isinstance(version.get("version"), str):
+        status.api = "ollama"
+        _, ps = await _call(session, "GET", root + "/api/ps")
+        status.loaded = [m["name"] for m in (ps or {}).get("models") or []]
+    elif isinstance(lms.get("models"), list):
+        status.api = "lmstudio"
+        for m in lms["models"]:
+            ids = [i["id"] for i in m.get("loaded_instances") or []]
+            if ids:
+                status.instances[m["key"]] = ids
+                status.loaded += [m["key"], *(i for i in ids if i != m["key"])]
+    elif isinstance(running.get("running"), list):
+        status.api = "llamaswap"
+        status.loaded = [m["model"] for m in running["running"] if m.get("state") != "stopped"]
+    elif any(isinstance(e.get("status"), dict) and "value" in e["status"] for e in entries):
+        status.api = "llamacpp"
+        busy = ("loaded", "loading", "sleeping")
+        status.loaded = [e["id"] for e in entries if (e.get("status") or {}).get("value") in busy]
+    return status
+
+
+# --- Unload --------------------------------------------------------------------------
+
+
+async def unload(session, server, model=None):
+    """Unload `model` (or everything) now, wait until the server confirms, and return what was freed."""
+    status = await get_status(session, server)
+    if not status.can_unload:
+        raise LLMError(f"Server '{server['name']}' has no unload command this node knows, so the model stays loaded.")
+    targets = [m for m in status.loaded if model is None or _key(m) == _key(model)]
+    if not targets:
+        return []
+    for target in targets:
+        await _send_unload(session, server, status, target)
+    deadline = time.monotonic() + UNLOAD_WAIT_S
+    while time.monotonic() < deadline:
+        status = await get_status(session, server)
+        if not any(status.is_loaded(t) for t in targets):
+            return targets
+        await asyncio.sleep(0.25)
+    raise LLMError(f"'{server['name']}' accepted the unload, but still lists the model after {UNLOAD_WAIT_S} seconds.")
+
+
+async def _send_unload(session, server, status, model):
+    root = "{0.scheme}://{0.netloc}".format(urlsplit(server["url"]))
+    wait = UNLOAD_WAIT_S
+    if status.api == "lmstudio":
+        # Asking for a model key frees only its oldest instance, so name each instance.
+        ids = status.instances.get(model, [model])
+        results = [
+            await _call(session, "POST", root + "/api/v1/models/unload", {"instance_id": i}, wait) for i in ids
+        ]
+        # 404: already gone, for example because it was listed under two names.
+        code, data = next((r for r in results if r[0] not in (200, 404)), (200, None))
+    elif status.api == "ollama":
+        code, data = await _call(session, "POST", root + "/api/generate", {"model": model, "keep_alive": 0}, wait)
+    elif status.api == "llamaswap":
+        code, data = await _call(session, "POST", f"{root}/api/models/unload/{quote(model)}", {}, wait)
+    else:  # Infernix speaks llama.cpp's route; wait=1 makes llama.cpp answer once the memory is free
+        code, data = await _call(session, "POST", root + "/models/unload?wait=1", {"model": model}, wait)
+        if status.api == "infernix" and code == 404:
+            # Off by default in Infernix. Its launcher's own route always answers this computer, but it unloads
+            # whatever is loaded: safe because it holds one model, which get_status just named.
+            code, data = await _call(session, "POST", root + "/launcher/api/unload", {}, wait)
+            if code in (401, 403, 404):
+                raise LLMError(
+                    "Infernix refused the unload. In its launcher, turn on Settings > Launcher server > llama.cpp endpoints."
+                )
+    if code != 200:
+        raise LLMError(f"'{server['name']}' could not unload the model. {_error_text(code, json.dumps(data))}")
+
+
+# --- Chat ----------------------------------------------------------------------------
+
+
+def build_body(model, prompt, instructions="", images=(), thinking="off", temperature=0.7, max_tokens=4096,
+               seed=0, top_p=-1, top_k=-1, min_p=-1, presence_penalty=0, extra_params=""):
+    content = prompt
+    if images:
+        content = [{"type": "image_url", "image_url": {"url": u}} for u in images]
+        content.insert(0, {"type": "text", "text": prompt or "Describe this."})
+    messages = [{"role": "system", "content": instructions}] if instructions else []
+    body = {
+        "model": model,
+        "messages": [*messages, {"role": "user", "content": content}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_tokens": max_tokens,
+        "seed": seed,
+    }
+    # Sent only when set: the server's own default is often tuned to the model, and strict APIs refuse extra fields.
+    options = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p}
+    body.update({k: v for k, v in options.items() if v >= 0})
+    if presence_penalty:
+        body["presence_penalty"] = presence_penalty
+    if thinking != "model default":
+        body["reasoning_effort"] = "none" if thinking == "off" else thinking
+    if extra_params.strip():
+        try:
+            extra = json.loads(extra_params)
+        except ValueError as e:
+            raise LLMError(f"extra_params is not valid JSON: {e}") from None
+        if not isinstance(extra, dict):
+            raise LLMError('extra_params must be a JSON object, for example {"top_p": 0.9}')
+        if clash := PROTECTED_FIELDS & extra.keys():
+            raise LLMError(f"extra_params cannot set {', '.join(sorted(clash))}.")
+        # null removes a field the node sends, for servers that refuse it.
+        body = {k: v for k, v in {**body, **extra}.items() if v is not None}
+    return body
+
+
+@dataclass
+class Reply:
+    text: str = ""
+    thinking: str = ""
+    finish: str = ""
+    tokens: int = 0
+    thinking_refused: bool = False
+
+
+async def chat(session, server, body):
+    """Send one request and collect the streamed answer."""
+    if urlsplit(server["url"]).hostname == "api.openai.com" and "max_tokens" in body:
+        body = {**body, "max_completion_tokens": body["max_tokens"]}  # newer OpenAI models refuse max_tokens
+        del body["max_tokens"]
+    try:
+        async with session.post(server["url"] + "/chat/completions", json=body, allow_redirects=False) as r:
+            if r.status != 200:
+                message = _error_text(r.status, await r.text())
+            elif "event-stream" in r.headers.get("Content-Type", ""):
+                return _finish(await _read_stream(r))
+            else:
+                return _finish(_read_whole(await r.json(content_type=None)))
+    except asyncio.TimeoutError:
+        raise LLMError(f"'{server['name']}' sent nothing for {READ_TIMEOUT_S // 60} minutes.") from None
+    except (aiohttp.ClientError, OSError) as e:
+        raise LLMError(f"Lost the connection to '{server['name']}' ({type(e).__name__}).") from None
+    if r.status == 400 and body.get("reasoning_effort") == "none" and re.search("reason|think", message, re.I):
+        # Some models cannot switch thinking off. Let them think rather than fail the workflow.
+        reply = await chat(session, server, {k: v for k, v in body.items() if k != "reasoning_effort"})
+        reply.thinking_refused = True
+        return reply
+    raise LLMError(f"'{server['name']}' refused the request. {message}")
+
+
+async def _read_stream(response):
+    reply, done = Reply(), False
+    async for raw in response.content:
+        line = raw.strip()
+        if not line.startswith(b"data:"):
+            continue  # blank lines, and ': loading' keep-alives while a model loads
+        payload = line[5:].strip()
+        if payload == b"[DONE]":
+            done = True
+            break
+        event = json.loads(payload)
+        if event.get("error"):
+            raise LLMError("The server reported an error. " + _error_text(200, payload).removeprefix("HTTP 200: "))
+        _absorb(reply, event, "delta")
+    if not (done or reply.finish):
+        raise LLMError("The server stopped in the middle of its answer.")
+    return reply
+
+
+def _read_whole(data):
+    reply = Reply()
+    if not isinstance(data, dict) or not data.get("choices"):
+        raise LLMError("The server's answer was not a chat completion.")
+    _absorb(reply, data, "message")
+    return reply
+
+
+def _absorb(reply, event, part):
+    for choice in event.get("choices") or []:
+        message = choice.get(part) or {}
+        reply.text += message.get("content") or ""
+        thought = message.get("reasoning_content") or message.get("reasoning")
+        reply.thinking += thought if isinstance(thought, str) else ""
+        reply.finish = choice.get("finish_reason") or reply.finish
+    reply.tokens = (event.get("usage") or {}).get("completion_tokens") or reply.tokens
+
+
+def _finish(reply):
+    # Servers without a reasoning parser leave the thoughts in the answer; some templates omit the opening tag.
+    match = re.match(r"\s*(?:<think(?:ing)?>)?(.*?)</think(?:ing)?>(.*)", reply.text, re.S)
+    if match:
+        reply.thinking += match[1].strip()
+        reply.text = match[2]
+    elif re.match(r"\s*<think(?:ing)?>", reply.text):
+        reply.thinking, reply.text = reply.thinking + reply.text, ""
+    reply.text = reply.text.strip()
+    if not reply.text:
+        if reply.finish == "length":
+            raise LLMError("The model used all of max_tokens before it answered. Raise max_tokens or turn thinking off.")
+        raise LLMError("The model returned an empty answer.")
+    return reply
+
+
+# --- Entry points for the nodes and routes ----------------------------------------------
+
+
+async def run_chat(server, body, unload_after, interrupted=lambda: False, before_load=lambda: None):
+    """One full turn: check the model, ask, and unload even when the request failed or was cancelled."""
+    model = body["model"]
+    async with _session(server) as session:
+        status = await get_status(session, server)
+        if status.models and _key(model) not in {_key(m) for m in [*status.models, *status.loaded]}:
+            raise LLMError(f"'{server['name']}' has no model named '{model}'. Pick one from the list.")
+        was_loaded = status.is_loaded(model)
+        if not was_loaded:
+            before_load()
+        if status.api == "lmstudio" and unload_after:
+            # Backstop: a load that is cancelled halfway finishes later, when nobody is left to unload it.
+            body = {"ttl": 60, **body}
+        started = time.monotonic()
+        notes, failure = [], None
+        try:
+            reply = await _until_cancelled(chat(session, server, body), interrupted)
+        except LLMError as e:
+            failure = e
+        finally:
+            seconds = time.monotonic() - started
+            if unload_after and status.can_unload:
+                try:
+                    await unload(session, server, model)
+                    notes.append("unloaded")
+                except (LLMError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    notes.append(f"NOT unloaded: {str(e) or type(e).__name__}")
+        if failure:
+            raise LLMError(" | ".join([str(failure), *notes]))
+    if unload_after and not status.can_unload:
+        notes.append("not unloaded: this server has no unload command")
+    if reply.finish == "length":
+        notes.insert(0, "CUT OFF at max_tokens")
+    # Some models refuse "none"; others, such as Muse Glimmer on Infernix, quietly think a little anyway.
+    if reply.thinking_refused or (body.get("reasoning_effort") == "none" and reply.thinking):
+        notes.insert(0, "this model cannot turn thinking off")
+    start = "was already loaded" if was_loaded else "loaded for this run"
+    info = [API_LABELS[status.api], model, *([start] if status.can_unload else []),
+            f"{reply.tokens} tokens in {seconds:.1f} s", *notes]
+    return reply, " | ".join(info)
+
+
+async def _until_cancelled(coro, interrupted):
+    task = asyncio.ensure_future(coro)
+    try:
+        while not (await asyncio.wait({task}, timeout=0.2))[0]:
+            if interrupted():
+                raise Cancelled
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()  # closes the connection, which tells the server to stop
+            await asyncio.wait({task})
+
+
+async def fetch_status(server):
+    async with _session(server) as session:
+        return await get_status(session, server)
+
+
+async def unload_now(server, model=None):
+    async with _session(server) as session:
+        return await unload(session, server, model)
+
+
+async def load_now(server, model):
+    """Every server here loads a model when a request names it, so ask for a single token."""
+    body = {"model": model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1}
+    async with _session(server) as session:
+        code, data = await _call(session, "POST", server["url"] + "/chat/completions", body, READ_TIMEOUT_S)
+    if code != 200:
+        raise LLMError(f"'{server['name']}' could not load the model. {_error_text(code, json.dumps(data))}")
+
+
+def run_sync(coro):
+    """Run a coroutine from a node. ComfyUI's executor already runs a loop in this thread, so use another one.
+
+    Blocking here is deliberate: an async node would let ComfyUI start a sampler while the LLM holds the VRAM.
+    """
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(asyncio.run, coro).result()

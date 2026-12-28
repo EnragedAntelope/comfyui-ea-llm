@@ -1,0 +1,5 @@
+# Kept in git, left out of the registry package.
+/tests/
+/.github/
+/AGENTS.md
+/CLAUDE.md

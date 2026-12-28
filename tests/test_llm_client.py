@@ -1,0 +1,237 @@
+import asyncio
+import json
+import time
+
+import llm_client as llm
+import pytest
+from fakes import Fake
+
+UNLOADERS = ["infernix", "lmstudio", "ollama", "llamacpp", "llamaswap"]
+
+
+def body(model="alpha", **kw):
+    return llm.build_body(model, "a fox", **kw)
+
+
+def run(fake, request=None, unload_after=True, **kw):
+    async def go():
+        async with fake:
+            return await llm.run_chat(fake.config, request or body(), unload_after, **kw)
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("api", UNLOADERS)
+def test_each_server_is_recognised_and_only_our_model_is_unloaded(api):
+    # Infernix holds one model at a time; the others may hold someone else's as well.
+    others = set() if api == "infernix" else {"beta"}
+    fake = Fake(api, loaded=others)
+    reply, info = run(fake)
+    assert (reply.text, reply.tokens) == ("a red fox", 7)
+    assert fake.loaded == others
+    assert info.startswith(llm.API_LABELS[api]) and info.endswith("| unloaded")
+
+
+@pytest.mark.parametrize("api", UNLOADERS)
+def test_keep_loaded_leaves_the_model(api):
+    fake = Fake(api)
+    run(fake, unload_after=False)
+    assert fake.loaded == {"alpha"}
+
+
+def test_infernix_uses_the_exact_route_when_it_is_on():
+    fake = Fake("infernix", llamacpp_api=True)
+    run(fake)
+    assert fake.sent("/models/unload") == [{"model": "alpha"}]
+    assert not fake.sent("/launcher/api/unload")
+
+
+def test_infernix_never_unloads_a_model_that_replaced_ours():
+    fake = Fake("infernix", loaded=["beta"])
+
+    async def go():
+        async with fake:
+            return await llm.unload_now(fake.config, "alpha")
+    assert asyncio.run(go()) == []
+    assert fake.loaded == {"beta"}
+
+
+def test_lmstudio_unloads_every_instance_of_the_model():
+    fake = Fake("lmstudio", loaded=["my-alias", "alpha"], instances={"alpha": ["my-alias", "alpha"]})
+    run(fake)
+    assert not fake.loaded
+
+
+def test_ollama_latest_suffix_is_the_same_model():
+    fake = Fake("ollama", models=["alpha:latest"])
+    fake.loaded = {"alpha:latest"}
+
+    async def go():
+        async with fake:
+            return await llm.unload_now(fake.config, "alpha")
+    assert asyncio.run(go()) == ["alpha:latest"]
+
+
+def test_unload_all():
+    fake = Fake("ollama", loaded=["alpha", "beta"])
+
+    async def go():
+        async with fake:
+            await llm.unload_now(fake.config)
+    asyncio.run(go())
+    assert not fake.loaded
+
+
+def test_generic_server_says_it_cannot_unload():
+    _, info = run(Fake("generic"))
+    assert "no unload command" in info
+
+
+def test_ignored_unload_is_reported_and_the_answer_kept(monkeypatch):
+    monkeypatch.setattr(llm, "UNLOAD_WAIT_S", 0.5)
+    fake = Fake("llamacpp")
+    fake.unload_ignored = True
+    reply, info = run(fake)
+    assert reply.text == "a red fox" and "NOT unloaded" in info
+
+
+def test_cancel_stops_quickly_and_still_unloads():
+    fake = Fake("lmstudio", events=[{"content": "a"}, "hang"])
+    started = time.monotonic()
+    with pytest.raises(llm.Cancelled):
+        run(fake, interrupted=lambda: time.monotonic() - started > 0.5)
+    assert time.monotonic() - started < 5
+    assert not fake.loaded
+
+
+@pytest.mark.parametrize("events, words", [
+    ([{"content": "half"}, "drop"], "middle"),
+    ([{"error": {"message": "out of memory"}}], "out of memory"),
+    ([{"reasoning_content": "hmm"}, "length"], "Raise max_tokens"),
+    ([{"content": "<think>never closed"}, "length"], "Raise max_tokens"),
+    (["stop"], "empty answer"),
+])
+def test_bad_answers_fail_clearly_and_still_unload(events, words):
+    fake = Fake("infernix", events=events)
+    with pytest.raises(llm.LLMError, match=words):
+        run(fake)
+    assert not fake.loaded
+
+
+@pytest.mark.parametrize("events", [
+    [{"reasoning_content": "hmm"}, {"content": "fox"}, "stop"],
+    [{"reasoning": "hmm"}, {"content": "fox"}, "stop"],
+    [{"content": "<think>hmm</think>\n\nfox"}, "stop"],
+    [{"content": "hmm</think>fox"}, "stop"],
+])
+def test_thinking_never_reaches_the_answer(events):
+    reply, _ = run(Fake("generic", events=events))
+    assert (reply.thinking, reply.text) == ("hmm", "fox")
+
+
+@pytest.mark.parametrize("options", [
+    {"no_effort_none": True}, {"events": [{"reasoning_content": "hmm"}, {"content": "a red fox"}, "stop"]},
+])
+def test_model_that_cannot_stop_thinking_still_answers(options):
+    reply, info = run(Fake("infernix", **options), body(thinking="off"))
+    assert reply.text == "a red fox" and "cannot turn thinking off" in info
+
+
+def test_cut_off_answer_is_flagged():
+    _, info = run(Fake("generic", events=[{"content": "a red"}, "length"]))
+    assert "CUT OFF" in info
+
+
+def test_unknown_model_is_refused_before_anything_loads():
+    fake = Fake("infernix")
+    with pytest.raises(llm.LLMError, match="no model named"):
+        run(fake, request=body("gone"))
+    assert not fake.sent("/v1/chat/completions")
+
+
+def test_comfy_vram_is_freed_only_when_the_model_must_load():
+    freed = []
+    run(Fake("ollama", loaded=["alpha"]), before_load=lambda: freed.append(1))
+    assert not freed
+    run(Fake("ollama"), before_load=lambda: freed.append(1))
+    assert freed == [1]
+
+
+def test_redirects_are_not_followed():
+    fake = Fake("generic", redirect="http://127.0.0.1:9/steal")
+    with pytest.raises(llm.LLMError, match="HTTP 307"):
+        run(fake)
+
+
+def test_api_key_comes_from_the_environment_and_stays_out_of_errors(monkeypatch):
+    monkeypatch.setenv("FAKE_LLM_KEY", "s3cret")
+    fake = Fake("generic", key="s3cret")
+
+    async def go(**extra):
+        async with fake:
+            return await llm.run_chat({**fake.config, **extra}, body(), True)
+    assert asyncio.run(go(api_key_env="FAKE_LLM_KEY"))[0].text == "a red fox"
+    with pytest.raises(llm.LLMError, match="refused access"):
+        asyncio.run(go())
+    monkeypatch.delenv("FAKE_LLM_KEY")
+    with pytest.raises(llm.LLMError, match="FAKE_LLM_KEY is not set"):
+        asyncio.run(go(api_key_env="FAKE_LLM_KEY"))
+
+
+def test_server_not_running():
+    with pytest.raises(llm.LLMError, match="Is it running"):
+        asyncio.run(llm.fetch_status({"name": "x", "url": "http://127.0.0.1:9/v1"}))
+
+
+def test_build_body():
+    b = body(instructions="Be brief", images=["data:x"], thinking="off", temperature=-1,
+             top_k=0, presence_penalty=0.5, extra_params='{"top_p": 0.9, "seed": null}')
+    assert [m["role"] for m in b["messages"]] == ["system", "user"]
+    assert [p["type"] for p in b["messages"][1]["content"]] == ["text", "image_url"]
+    assert b["reasoning_effort"] == "none" and b["top_p"] == 0.9
+    assert b["top_k"] == 0 and b["presence_penalty"] == 0.5
+    assert not {"temperature", "seed", "min_p"} & b.keys()
+    assert not {"top_p", "top_k", "min_p", "presence_penalty"} & body().keys()  # untouched options are not sent
+    for bad in ("{", "[1]", '{"messages": []}'):
+        with pytest.raises(llm.LLMError):
+            body(extra_params=bad)
+
+
+@pytest.mark.parametrize("given, url", [
+    ("192.168.1.20:1234", "http://192.168.1.20:1234/v1"),
+    ("http://127.0.0.1:1234/v1/", "http://127.0.0.1:1234/v1"),
+    ("nas:8080", "http://nas:8080/v1"),
+    ("100.101.102.103:1234", "http://100.101.102.103:1234/v1"),
+    ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1"),
+])
+def test_addresses(given, url):
+    assert llm.normalize_url(given) == url
+
+
+@pytest.mark.parametrize("given", [
+    "http://example.com/v1", "8.8.8.8:80", "file:///etc/passwd", "https://user:pw@example.com",
+    "https://example.com/v1?key=abc", "", "http://x:notaport",
+])
+def test_unsafe_addresses_are_refused(given):
+    with pytest.raises(llm.LLMError):
+        llm.normalize_url(given)
+
+
+def test_servers_file(tmp_path):
+    path = str(tmp_path / "sub" / "servers.json")
+    assert "localhost:1234" in llm.load_servers(path)
+    llm.add_server(path, " NAS ", "nas:8080")
+    saved = json.loads((tmp_path / "sub" / "servers.json").read_text())["servers"]
+    assert saved[-1] == {"name": "NAS", "url": "http://nas:8080/v1"}
+    with pytest.raises(llm.LLMError, match="already"):
+        llm.add_server(path, "NAS", "nas:9")
+    with pytest.raises(llm.LLMError, match="not set up"):
+        llm.get_server(path, "someone else's server")
+    (tmp_path / "sub" / "servers.json").write_text("{broken")
+    with pytest.raises(llm.LLMError, match="could not be read"):
+        llm.load_servers(path)
+
+
+def test_run_sync_works_inside_a_running_loop():
+    async def outer():
+        return llm.run_sync(asyncio.sleep(0, "ok"))
+    assert asyncio.run(outer()) == "ok"

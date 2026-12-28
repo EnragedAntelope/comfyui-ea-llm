@@ -1,0 +1,57 @@
+# AGENTS.md - comfyui-infernix
+
+ComfyUI nodes that call OpenAI-compatible LLM servers, mainly for prompt enhancement, and unload the model right after.
+Users read `README.md`; this file is for whoever changes the code.
+
+## Current state
+
+_Last verified: 2026-12-28_
+
+- **Status:** first version, 0.1.0. Not in the ComfyUI registry.
+- **Works:** both nodes, the panel buttons, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
+  against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text).
+- **In progress:** the final name. Node IDs (`EA_LLMChat`, `EA_LLMUnload`) are neutral so a repo rename breaks no workflow.
+- **Known gaps:** Ollama, llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
+  text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
+  length is not offered: only LM Studio takes it over its API. No publish workflow yet.
+- **Deep docs:** none beyond this file.
+
+## Commands
+
+```
+pip install aiohttp pytest ruff
+pytest tests
+ruff check .
+```
+
+Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and `tests/pytest.ini` keeps pytest away from it.
+
+## Layout
+
+- `llm_client.py`: everything that talks to servers. No ComfyUI imports.
+- `nodes.py`: the two V3 nodes. `routes.py`: what the panel buttons call. `web/ea_llm.js`: the panel.
+- `web/docs/`: in-app help, one file per node ID. `tests/fakes.py`: a stand-in for each server.
+
+## Decisions to keep
+
+- **`execute` blocks on purpose.** An async node lets ComfyUI start a sampler while the LLM still holds the VRAM.
+- **Unload means confirmed.** Send the command, then poll until the server stops listing the model.
+- **Unload runs in `finally`**, so failure and cancel free the memory too. For LM Studio a short `ttl` covers a load that
+  is cancelled halfway and finishes later.
+- **LM Studio answers unknown routes with HTTP 200 and an error body.** Detect servers by content, never by status code.
+- **Infernix has two unload routes.** `/models/unload` names the model but is off by default (404). `/launcher/api/unload`
+  always answers this computer but unloads whatever is loaded, so it is used only after checking which model that is.
+- **"Thinking off" is a request, not a guarantee.** Some models refuse `reasoning_effort: "none"` (HTTP 400, retried
+  without it) and Muse Glimmer on Infernix thinks at "low" anyway. The info line reports both.
+- **Sampling options are sent only when changed.** Servers tune their own defaults per model, and OpenAI refuses unknown
+  fields such as `top_k`. Infernix refuses a repetition penalty, so the node offers `presence_penalty`, which all accept.
+- **Security rules:** server addresses come only from `servers.json`, never from a workflow; adding one needs a request
+  from this computer; no redirects; keys only by environment variable name; routes return names, never addresses.
+- **Answers are never saved in the workflow.** The panel widget needs `serialize: false` in its options (queued prompt) and
+  `serialize = false` on the widget (saved file).
+
+## Testing against real servers
+
+Check free VRAM and the ComfyUI queue right before loading a model, and unload it after. Infernix sized with `auto` takes
+nearly all free VRAM while loaded. An answer that takes about 1 ms (a fake server) can reach the browser before it knows
+the job, so the panel stays blank: give fakes a delay in browser tests.
