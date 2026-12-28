@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import io as bytes_io
 import json
 import logging
@@ -7,6 +8,8 @@ import os
 import comfy.model_management as mm
 import folder_paths
 import numpy as np
+import psutil
+import torch
 from comfy_api.latest import io
 from PIL import Image
 
@@ -71,6 +74,32 @@ def _image_urls(images, max_side):
 def _free_comfy_vram():
     mm.unload_all_models()
     mm.soft_empty_cache()
+
+
+def _free_memory():
+    """Free bytes on this computer, counting every program and not only ComfyUI."""
+    free = {}
+    try:
+        free["VRAM"] = _free_vram()
+    except Exception as e:  # not an NVIDIA GPU, or an unusual driver: the report goes without it
+        logging.debug("[EA LLM] VRAM not measured: %s", e)
+    free["RAM"] = psutil.virtual_memory().available
+    return free
+
+
+def _free_vram():
+    """Ask the NVIDIA driver. On Windows, torch.cuda.mem_get_info ignores what other programs use."""
+    class Memory(ctypes.Structure):
+        _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    uuid = f"GPU-{torch.cuda.get_device_properties(mm.get_torch_device()).uuid}".encode()
+    nvml = ctypes.CDLL("nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
+    gpu, memory = ctypes.c_void_p(), Memory()
+    for code in (nvml.nvmlInit_v2(), nvml.nvmlDeviceGetHandleByUUID(uuid, ctypes.byref(gpu)),
+                 nvml.nvmlDeviceGetMemoryInfo(gpu, ctypes.byref(memory))):
+        if code:
+            raise OSError(f"NVML error {code}")
+    return memory.free
 
 
 def _server_input():
@@ -143,7 +172,9 @@ class EALLMChat(io.ComfyNode):
             outputs=[
                 io.String.Output("text", tooltip="The answer, ready for a text encoder."),
                 io.String.Output("thinking_text", display_name="thinking", tooltip="The model's reasoning, if any."),
-                io.String.Output("info", tooltip="Model, tokens, time, and whether it was unloaded."),
+                io.String.Output("info", tooltip="Run report for troubleshooting: server, model, time, tokens per second, "
+                                         "free VRAM and RAM, and the settings sent. Connect Preview as Text to read "
+                                         "it, or hover over the status line on the node."),
             ],
         )
 
@@ -170,6 +201,7 @@ class EALLMChat(io.ComfyNode):
                 llm.get_server(SERVERS_FILE, server), body, unload_after,
                 interrupted=mm.processing_interrupted,
                 before_load=_free_comfy_vram if free_comfy_vram else lambda: None,
+                free_memory=_free_memory,
             ))
         except llm.Cancelled:
             mm.throw_exception_if_processing_interrupted()
@@ -194,7 +226,7 @@ class EALLMUnload(io.ComfyNode):
                 io.MatchType.Input("value", template=kind, tooltip="Anything. It comes out unchanged."),
                 _server_input(),
             ],
-            outputs=[io.MatchType.Output(template=kind, id="passed", display_name="value")],
+            outputs=[io.MatchType.Output(template=kind, id="passed", display_name="value", tooltip="The same value.")],
         )
 
     @classmethod
@@ -203,5 +235,8 @@ class EALLMUnload(io.ComfyNode):
 
     @classmethod
     def execute(cls, value, server):
-        llm.run_sync(llm.unload_now(llm.get_server(SERVERS_FILE, server)))
+        try:
+            llm.run_sync(llm.unload_now(llm.get_server(SERVERS_FILE, server)))
+        except llm.ServerOffline as e:  # a stopped server holds no memory, so the workflow can go on
+            logging.warning("[EA LLM] Nothing to unload. %s", e)
         return io.NodeOutput(value)

@@ -28,7 +28,8 @@ def test_each_server_is_recognised_and_only_our_model_is_unloaded(api):
     reply, info = run(fake)
     assert (reply.text, reply.tokens) == ("a red fox", 7)
     assert fake.loaded == others
-    assert info.startswith(llm.API_LABELS[api]) and info.endswith("| unloaded")
+    summary = info.splitlines()[0]
+    assert summary.startswith(llm.API_LABELS[api]) and summary.endswith("| unloaded")
 
 
 @pytest.mark.parametrize("api", UNLOADERS)
@@ -109,6 +110,7 @@ def test_cancel_stops_quickly_and_still_unloads():
     ([{"reasoning_content": "hmm"}, "length"], "Raise max_tokens"),
     ([{"content": "<think>never closed"}, "length"], "Raise max_tokens"),
     (["stop"], "empty answer"),
+    (["garbage"], "not valid JSON"),
 ])
 def test_bad_answers_fail_clearly_and_still_unload(events, words):
     fake = Fake("infernix", events=events)
@@ -139,6 +141,24 @@ def test_model_that_cannot_stop_thinking_still_answers(options):
 def test_cut_off_answer_is_flagged():
     _, info = run(Fake("generic", events=[{"content": "a red"}, "length"]))
     assert "CUT OFF" in info
+
+
+def test_report_has_the_facts_but_no_private_text():
+    free = iter([20, 8, 20])
+    request = body(instructions="Be brief", top_p=0.9)
+    _, info = run(Fake("ollama"), request, free_memory=lambda: {"VRAM": next(free) * 2**30})
+    for words in ("Server: fake (Ollama)", "Model: alpha (loaded for this run)", "to the first token", "7 out",
+                  "20.0 GB before, 8.0 GB with the model, 20.0 GB at the end (about 12.0 GB used)",
+                  "8 characters of instructions, 5 of prompt, 0 image(s)", '"top_p": 0.9'):
+        assert words in info
+    for private in ("a fox", "Be brief", "a red fox", "127.0.0.1"):
+        assert private not in info
+
+
+def test_a_failure_carries_the_report_too():
+    with pytest.raises(llm.LLMError, match="out of memory") as e:
+        run(Fake("infernix", events=[{"error": {"message": "out of memory"}}]))
+    assert "Settings sent:" in str(e.value) and "a fox" not in str(e.value)
 
 
 def test_unknown_model_is_refused_before_anything_loads():
@@ -178,7 +198,7 @@ def test_api_key_comes_from_the_environment_and_stays_out_of_errors(monkeypatch)
 
 
 def test_server_not_running():
-    with pytest.raises(llm.LLMError, match="Is it running"):
+    with pytest.raises(llm.ServerOffline, match="Is it running"):
         asyncio.run(llm.fetch_status({"name": "x", "url": "http://127.0.0.1:9/v1"}))
 
 

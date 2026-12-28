@@ -62,6 +62,7 @@ async function refresh(node, fresh = false) {
     if (!data.can_unload) text = "ready (this server has no unload)";
     if (!known) text = `"${model.value}" is not on this server`;
     ui.status.textContent = `${data.api}: ${text}`;
+    ui.status.title = "State of the selected server";
     ui.unload.disabled = !data.can_unload;
 }
 
@@ -127,6 +128,7 @@ function buildPanel(node) {
     const output = document.createElement("textarea");
     output.readOnly = true;
     output.setAttribute("aria-label", "Last answer");
+    output.title = "The last answer. Not saved in the workflow";
     output.placeholder = "The answer appears here after a run";
     output.style.cssText =
         "flex:1;min-height:60px;resize:none;border:none;border-radius:4px;padding:6px;font:inherit;" +
@@ -168,7 +170,8 @@ app.registerExtension({
             if (!last) return;
             const { text, info } = JSON.parse(last);
             node.eaLLM.output.value = text;
-            node.eaLLM.status.textContent = info;
+            node.eaLLM.status.textContent = info.split("\n")[0];
+            node.eaLLM.status.title = info; // hover for the full report
         };
 
         // After this turn, so a node from a saved workflow has its own server and model by now.

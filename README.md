@@ -43,6 +43,8 @@ refuses the unload.
 - **unload_after** is on by default. For several LLM nodes in a row, set them to *keep loaded* and end with EA LLM Unload.
 - **seed** on *fixed* reuses the last answer without calling the model again. *Randomize* gives a new one every run.
 - To skip the node with Bypass, connect the prompt from a text node. It then passes through unchanged.
+- **info** is a run report: time, tokens per second, free VRAM and RAM, settings sent. Hover over the status line to read
+  it. Errors from the model include it too. Your prompt, the answer, the server's address and your key are left out.
 - **Show advanced inputs** has top_p, top_k, min_p, presence_penalty and the image size limit. Untouched, they are left
   to the server.
 - **extra_params** takes any other request field as JSON: `{"stop": ["###"], "response_format": {"type": "json_object"}}`.

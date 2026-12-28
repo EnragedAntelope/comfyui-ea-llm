@@ -39,6 +39,10 @@ class LLMError(RuntimeError):
     """A problem the user can act on; the message is shown on the node."""
 
 
+class ServerOffline(LLMError):
+    """Nothing answers at the server's address."""
+
+
 class Cancelled(Exception):
     """The user pressed cancel in ComfyUI."""
 
@@ -178,7 +182,7 @@ async def get_status(session, server):
     urls = [base + "/models", root + "/health", root + "/api/version", root + "/api/v1/models", root + "/running"]
     listing, *probes = await asyncio.gather(*(_call(session, "GET", u) for u in urls), return_exceptions=True)
     if isinstance(listing, (aiohttp.ClientError, asyncio.TimeoutError, OSError)):
-        raise LLMError(f"No answer from server '{server['name']}'. Is it running?")
+        raise ServerOffline(f"No answer from server '{server['name']}'. Is it running?")
     if isinstance(listing, BaseException):
         raise listing
     code, data = listing
@@ -314,6 +318,8 @@ class Reply:
     thinking: str = ""
     finish: str = ""
     tokens: int = 0
+    prompt_tokens: int = 0
+    first_token_at: float = 0
     thinking_refused: bool = False
 
 
@@ -334,6 +340,8 @@ async def chat(session, server, body):
         raise LLMError(f"'{server['name']}' sent nothing for {READ_TIMEOUT_S // 60} minutes.") from None
     except (aiohttp.ClientError, OSError) as e:
         raise LLMError(f"Lost the connection to '{server['name']}' ({type(e).__name__}).") from None
+    except ValueError:
+        raise LLMError(f"'{server['name']}' sent an answer that is not valid JSON.") from None
     if r.status == 400 and body.get("reasoning_effort") == "none" and re.search("reason|think", message, re.I):
         # Some models cannot switch thinking off. Let them think rather than fail the workflow.
         reply = await chat(session, server, {k: v for k, v in body.items() if k != "reasoning_effort"})
@@ -376,7 +384,11 @@ def _absorb(reply, event, part):
         thought = message.get("reasoning_content") or message.get("reasoning")
         reply.thinking += thought if isinstance(thought, str) else ""
         reply.finish = choice.get("finish_reason") or reply.finish
-    reply.tokens = (event.get("usage") or {}).get("completion_tokens") or reply.tokens
+        if not reply.first_token_at and (reply.text or reply.thinking):
+            reply.first_token_at = time.monotonic()
+    usage = event.get("usage") or {}
+    reply.tokens = usage.get("completion_tokens") or reply.tokens
+    reply.prompt_tokens = usage.get("prompt_tokens") or reply.prompt_tokens
 
 
 def _finish(reply):
@@ -398,9 +410,19 @@ def _finish(reply):
 # --- Entry points for the nodes and routes ----------------------------------------------
 
 
-async def run_chat(server, body, unload_after, interrupted=lambda: False, before_load=lambda: None):
-    """One full turn: check the model, ask, and unload even when the request failed or was cancelled."""
+async def run_chat(server, body, unload_after, interrupted=lambda: False, before_load=lambda: None, free_memory=dict):
+    """One full turn: check the model, ask, and unload even when the request failed or was cancelled.
+
+    Returns the reply and a report. The report's first line is a summary; it never holds the prompt or the answer.
+    """
     model = body["model"]
+    memory = {}
+    if _is_this_computer(server):  # the memory of another computer cannot be measured from here
+        def measure(when):
+            memory[when] = free_memory()
+    else:
+        def measure(when):
+            pass
     async with _session(server) as session:
         status = await get_status(session, server)
         if status.models and _key(model) not in {_key(m) for m in [*status.models, *status.loaded]}:
@@ -411,33 +433,73 @@ async def run_chat(server, body, unload_after, interrupted=lambda: False, before
         if status.api == "lmstudio" and unload_after:
             # Backstop: a load that is cancelled halfway finishes later, when nobody is left to unload it.
             body = {"ttl": 60, **body}
+        measure("before")
         started = time.monotonic()
-        notes, failure = [], None
+        notes, failure, reply = [], None, None
         try:
             reply = await _until_cancelled(chat(session, server, body), interrupted)
         except LLMError as e:
             failure = e
         finally:
             seconds = time.monotonic() - started
+            measure("with the model")
             if unload_after and status.can_unload:
                 try:
                     await unload(session, server, model)
                     notes.append("unloaded")
                 except (LLMError, aiohttp.ClientError, asyncio.TimeoutError) as e:
                     notes.append(f"NOT unloaded: {str(e) or type(e).__name__}")
-        if failure:
-            raise LLMError(" | ".join([str(failure), *notes]))
+            measure("at the end")
     if unload_after and not status.can_unload:
         notes.append("not unloaded: this server has no unload command")
+    details = _details(server, status, body, was_loaded, reply, started, seconds, memory)
+    if failure:
+        raise LLMError("\n".join([" | ".join([str(failure), *notes]), "", *details]))
     if reply.finish == "length":
         notes.insert(0, "CUT OFF at max_tokens")
     # Some models refuse "none"; others, such as Muse Glimmer on Infernix, quietly think a little anyway.
     if reply.thinking_refused or (body.get("reasoning_effort") == "none" and reply.thinking):
         notes.insert(0, "this model cannot turn thinking off")
-    start = "was already loaded" if was_loaded else "loaded for this run"
-    info = [API_LABELS[status.api], model, *([start] if status.can_unload else []),
-            f"{reply.tokens} tokens in {seconds:.1f} s", *notes]
-    return reply, " | ".join(info)
+    summary = " | ".join([API_LABELS[status.api], model, f"{reply.tokens} tokens in {seconds:.1f} s", *notes])
+    return reply, "\n".join([summary, *details])
+
+
+def _is_this_computer(server):
+    host = urlsplit(server["url"]).hostname
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def _details(server, status, body, was_loaded, reply, started, seconds, memory):
+    """What a bug report needs, without the address, the key, the prompt or the answer."""
+    lines = [f"Server: {server['name']} ({API_LABELS[status.api]})", f"Model: {body['model']}"]
+    if status.can_unload:
+        lines[-1] += " (was already loaded)" if was_loaded else " (loaded for this run)"
+    if reply and reply.first_token_at:
+        wait = reply.first_token_at - started
+        writing = max(seconds - wait, 0.001)
+        loading = "" if was_loaded else ", model loading included"
+        lines.append(f"Time: {seconds:.1f} s = {wait:.1f} s to the first token{loading} + {writing:.1f} s writing")
+        if reply.tokens and writing > 0.1:
+            lines[-1] += f" ({reply.tokens / writing:.0f} tokens/s)"
+    else:
+        lines.append(f"Time: {seconds:.1f} s")
+    if reply:
+        lines.append(f"Tokens: {reply.prompt_tokens} in, {reply.tokens} out, stopped by: {reply.finish or 'unknown'}")
+    for kind in memory.get("before", {}):
+        free = {when: values[kind] / 2**30 for when, values in memory.items()}
+        line = f"Free {kind}: " + ", ".join(f"{gb:.1f} GB {when}" for when, gb in free.items())
+        used = free["before"] - free["with the model"]
+        if not was_loaded and used > 0.1:
+            line += f" (about {used:.1f} GB used)"
+        lines.append(line)
+    *system, user = (m["content"] for m in body["messages"])
+    parts = [{"type": "text", "text": user}] if isinstance(user, str) else user
+    images = sum(p["type"] == "image_url" for p in parts)
+    lines.append(f"Sent: {sum(map(len, system))} characters of instructions, "
+                 f"{sum(len(p.get('text', '')) for p in parts)} of prompt, {images} image(s)")
+    settings = {k: v for k, v in body.items() if k not in PROTECTED_FIELDS | {"stream_options"}}
+    lines.append(f"Settings sent: {json.dumps(settings)}")
+    return lines
 
 
 async def _until_cancelled(coro, interrupted):

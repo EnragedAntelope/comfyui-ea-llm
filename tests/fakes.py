@@ -120,6 +120,8 @@ class Fake:
         for event in self.options.get("events", [{"content": "a red "}, {"content": "fox"}, "stop"]):
             if event == "hang":
                 await asyncio.sleep(30)
+            elif event == "garbage":
+                await response.write(b"data: {oops\n\n")
             elif event == "drop":
                 return response
             elif isinstance(event, str):

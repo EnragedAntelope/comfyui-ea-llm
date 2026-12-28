@@ -7,9 +7,13 @@ Sends your prompt to an LLM server and returns the answer. The model loads when 
 3. Type an idea in **prompt**, or connect an image and choose *Describe image as prompt*.
 4. Connect **text** to your text encoder and run.
 
+The **info** output is a run report for troubleshooting: time, tokens per second, free VRAM and RAM, and settings.
+Hover over the status line to read it.
+
 | Problem | Fix |
 |---|---|
 | "No answer from server" | Start the server, or check its address |
+| "has no model named" | Press **Refresh** and pick a model from the list |
 | "used all of max_tokens" | Raise **max_tokens** |
 | The answer never changes | Set **seed** to *randomize* |
 | The server refuses a field | Remove it in **extra_params**: `{"seed": null}` |

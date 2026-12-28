@@ -45,6 +45,10 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
   without it) and Muse Glimmer on Infernix thinks at "low" anyway. The info line reports both.
 - **Sampling options are sent only when changed.** Servers tune their own defaults per model, and OpenAI refuses unknown
   fields such as `top_k`. Infernix refuses a repetition penalty, so the node offers `presence_penalty`, which all accept.
+- **Free VRAM comes from the NVIDIA driver (NVML).** On Windows `torch.cuda.mem_get_info` ignores other programs, such as
+  the LLM server. VRAM and RAM are reported only when the server runs on this computer.
+- **The run report must not hold the prompt, the answer, an address or a key.** Users paste it into issues; a test checks it.
+- **EA LLM Unload lets the workflow go on if the server is off** (nothing to free) and stops it if an unload really fails.
 - **Security rules:** server addresses come only from `servers.json`, never from a workflow; adding one needs a request
   from this computer; no redirects; keys only by environment variable name; routes return names, never addresses.
 - **Answers are never saved in the workflow.** The panel widget needs `serialize: false` in its options (queued prompt) and
