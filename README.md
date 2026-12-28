@@ -12,7 +12,7 @@ Turn a short idea into a full prompt with your own LLM server, then get your VRA
 
 ```
 cd ComfyUI/custom_nodes
-git clone https://github.com/EnragedAntelope/comfyui-infernix
+git clone https://github.com/EnragedAntelope/comfyui-ea-llm
 ```
 
 Restart ComfyUI. The nodes are under **EA/LLM**. Open **Workflow > Browse Templates** for an example, or load
@@ -48,9 +48,18 @@ refuses the unload.
 - **Show advanced inputs** has top_p, top_k, min_p, presence_penalty and the image size limit. Untouched, they are left
   to the server.
 - **extra_params** takes any other request field as JSON: `{"stop": ["###"], "response_format": {"type": "json_object"}}`.
-- **Context length** is set in the server, not here. A smaller one needs less VRAM.
+- **LoRA and context length** are set in the server, not here. See below.
 
 **EA LLM Unload** passes any value through and unloads everything on the chosen server.
+
+## LoRA, context length and memory settings
+
+Servers fix these when a model loads, so a request cannot change them. Save them once in the server under their own model
+name, then pick that name in the node's **model** list.
+
+- **Infernix:** in the launcher, add a configuration to the model, give it an alias, and set the LoRA and context there.
+  Press **Refresh** on the node and the alias is in the list. A small context needs much less VRAM than the default.
+- **LM Studio:** set the context length in the model's default load settings.
 
 ## API keys
 
@@ -74,4 +83,4 @@ never shown, logged, saved in a workflow or sent to the browser, and ComfyUI doe
 - **free_comfy_vram** (advanced) clears ComfyUI's own models first so the LLM fits. ComfyUI reloads them afterwards.
 - Anyone who can open your ComfyUI can use the servers you added. Only the computer it runs on can add new ones.
 
-MIT license. Bugs and ideas: [issues](https://github.com/EnragedAntelope/comfyui-infernix/issues).
+MIT license. Bugs and ideas: [issues](https://github.com/EnragedAntelope/comfyui-ea-llm/issues).

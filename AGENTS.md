@@ -1,4 +1,4 @@
-# AGENTS.md - comfyui-infernix
+# AGENTS.md - comfyui-ea-llm
 
 ComfyUI nodes that call OpenAI-compatible LLM servers, mainly for prompt enhancement, and unload the model right after.
 Users read `README.md`; this file is for whoever changes the code.
@@ -10,7 +10,7 @@ _Last verified: 2026-12-28_
 - **Status:** first version, 0.1.0. Not in the ComfyUI registry.
 - **Works:** both nodes, the panel buttons, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
   against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text).
-- **In progress:** the final name. Node IDs (`EA_LLMChat`, `EA_LLMUnload`) are neutral so a repo rename breaks no workflow.
+- **In progress:** nothing.
 - **Known gaps:** Ollama, llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
   text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
   length is not offered: only LM Studio takes it over its API. No publish workflow yet.
@@ -49,6 +49,8 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
   the LLM server. VRAM and RAM are reported only when the server runs on this computer.
 - **The run report must not hold the prompt, the answer, an address or a key.** Users paste it into issues; a test checks it.
 - **EA LLM Unload lets the workflow go on if the server is off** (nothing to free) and stops it if an unload really fails.
+- **LoRA, context and memory settings stay out of the node.** Servers fix them at load time. On Infernix a named launcher
+  configuration has its own model ID, so it is picked like any model. The node never writes to a server's settings.
 - **Security rules:** server addresses come only from `servers.json`, never from a workflow; adding one needs a request
   from this computer; no redirects; keys only by environment variable name; routes return names, never addresses.
 - **Answers are never saved in the workflow.** The panel widget needs `serialize: false` in its options (queued prompt) and
