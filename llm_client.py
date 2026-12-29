@@ -280,7 +280,11 @@ async def _send_unload(session, server, status, model):
 
 
 def build_body(model, prompt, instructions="", images=(), thinking="off", temperature=0.7, max_tokens=4096,
-               seed=0, top_p=-1, top_k=-1, min_p=-1, presence_penalty=0, repeat_penalty=0, extra_params=""):
+               seed=0, top_p=-1, top_k=-1, min_p=-1, presence_penalty=0, frequency_penalty=0, repeat_penalty=0,
+               output_format="text", json_schema="", extra_params=""):
+    if output_format == "JSON":
+        response_format, rule = _json_format(json_schema)
+        instructions = "\n\n".join(filter(None, [instructions, rule]))
     content = prompt
     if images:
         content = [{"type": "image_url", "image_url": {"url": u}} for u in images]
@@ -297,10 +301,11 @@ def build_body(model, prompt, instructions="", images=(), thinking="off", temper
     # Sent only when set: the server's own default is often tuned to the model, and strict APIs refuse extra fields.
     options = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "min_p": min_p}
     body.update({k: v for k, v in options.items() if v >= 0})
-    if presence_penalty:
-        body["presence_penalty"] = presence_penalty
-    if repeat_penalty:
-        body["repeat_penalty"] = repeat_penalty
+    penalties = {"presence_penalty": presence_penalty, "frequency_penalty": frequency_penalty,
+                 "repeat_penalty": repeat_penalty}
+    body.update({k: v for k, v in penalties.items() if v})
+    if output_format == "JSON":
+        body["response_format"] = response_format
     if thinking != "model default":
         body["reasoning_effort"] = "none" if thinking == "off" else thinking
     if extra_params.strip():
@@ -317,12 +322,46 @@ def build_body(model, prompt, instructions="", images=(), thinking="off", temper
     return body
 
 
+def _json_format(schema_text):
+    """The response_format field, and the same demand in words: OpenAI insists on that, and it helps every model."""
+    rule = "Output format: reply with one valid JSON object and nothing else, even where plain text is asked for above."
+    if not schema_text.strip():
+        return {"type": "json_object"}, rule
+    try:
+        schema = json.loads(schema_text)
+    except ValueError as e:
+        raise LLMError(f"json_schema is not valid JSON: {e}") from None
+    if not isinstance(schema, dict):
+        raise LLMError('json_schema must be a JSON object, for example {"type": "object", "properties": {...}}')
+    rule += " It must match this JSON schema: " + json.dumps(schema, ensure_ascii=False)
+    return {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}, rule
+
+
+def _wants_json(body):
+    wanted = body.get("response_format")
+    return isinstance(wanted, dict) and wanted.get("type") in ("json_object", "json_schema")
+
+
+def _check_json(text):
+    """Return the text without a Markdown fence around it, and whether it is JSON."""
+    fenced = re.fullmatch(r"```\w*\s*(.*?)\s*```", text, re.S)
+    text = fenced[1] if fenced else text
+    try:
+        json.loads(text)
+    except ValueError:
+        return text, False
+    return text, True
+
+
 def fit_body(body, api):
     """Return the body as this kind of server understands it, and the names of the settings it does not have."""
     missing = sorted(IGNORED_FIELDS.get(api, set()) & body.keys())
     body = {k: v for k, v in body.items() if k not in missing}
     if api == "generic" and "repeat_penalty" in body:  # vLLM and OpenRouter call it repetition_penalty
         body = {"repetition_penalty": body["repeat_penalty"], **body}
+    if api == "lmstudio" and body.get("response_format") == {"type": "json_object"}:  # refused with HTTP 400
+        any_object = {"name": "answer", "schema": {"type": "object"}}
+        body["response_format"] = {"type": "json_schema", "json_schema": any_object}
     return body, missing
 
 
@@ -394,8 +433,11 @@ def _read_whole(data):
 def _absorb(reply, event, part):
     for choice in event.get("choices") or []:
         message = choice.get(part) or {}
-        reply.text += message.get("content") or ""
-        thought = message.get("reasoning_content") or message.get("reasoning")
+        text, thought = message.get("content") or "", message.get("reasoning_content") or message.get("reasoning")
+        if isinstance(text, list):  # Mistral's own API sends typed parts
+            thought = "".join(_part_text(p.get("thinking")) for p in text)
+            text = _part_text(text)
+        reply.text += text
         reply.thinking += thought if isinstance(thought, str) else ""
         reply.finish = choice.get("finish_reason") or reply.finish
         if not reply.first_token_at and (reply.text or reply.thinking):
@@ -405,15 +447,78 @@ def _absorb(reply, event, part):
     reply.prompt_tokens = usage.get("prompt_tokens") or reply.prompt_tokens
 
 
+def _part_text(parts):
+    if isinstance(parts, str):
+        return parts
+    return "".join(p.get("text") or "" for p in parts or [])
+
+
+# Most servers move thoughts to their own field. When one does not know the model, they arrive inside the answer.
+# Formats checked on 2026-12-28 against the reasoning parsers of vLLM and llama.cpp.
+_THINK = r"(?:seed:|mm:|ifm\|)?think(?:ing|_fast|_faster)?(?::[^\s>]+)?"  # Seed, MiniMax, K2 and Hunyuan variants
+_FORMATS = [[re.compile(p, re.I | re.S) for p in (a, a.removeprefix(r"\A"), b, f"(?:{a})(.*?)(?:{b})")] for a, b in [
+    (rf"<{_THINK}>", rf"</{_THINK}>"),  # DeepSeek, Qwen, GLM, Nemotron and most others
+    (r"\[THINK\]", r"\[/THINK\]"),  # Mistral
+    (r"<\|channel>(?:thought\b)?", r"<channel\|>"),  # Gemma 4
+    (r"<\|START_THINKING\|>", r"<\|END_THINKING\|>"),  # Cohere
+    ("\u25c1think\u25b7", "\u25c1/think\u25b7"),  # Kimi VL
+    (r"<\|open\|>\s*think\s*<\|sep\|>", r"<\|close\|>\s*think\s*<\|sep\|>"),  # Kimi K3
+    (r"<\|channel\|>(?:analysis|commentary)<\|message\|>", r"<\|end\|>"),  # gpt-oss with its headers lost
+    # Ordinary words, which an answer in XML may use too, so these count only at the very start.
+    (r"\A<(?:thought|reasoning|reason)>", r"</(?:thought|reasoning|reason)>"),
+]]
+_GRANITE = re.compile(r"Here(?:'s| is) my thought process:(.*?)(?:Here(?:'s| is) my response:(.*)|\Z)", re.S)
+# gpt-oss writes <|channel|>analysis<|message|>..., Muse writes to=self<|message|>...
+_MESSAGE = re.compile(
+    r"(?:<\|channel\|>\s*(\w+)[^<]*(?:<\|constrain\|>[^<]*)?|\b(to=\w+)\s*)?<\|message\|>(.*?)"
+    r"(?=<\|(?:end|eom|eot|return|call|start|channel)\|>|\bto=\w+\s*<\|message\|>|\Z)", re.S)
+_ANSWER_CHANNELS = {"final", "to=user", "to=commentary", ""}
+_END_TOKEN = re.compile(r"(?:<\|(?:end|eom|eot|eot_id|return|call|im_end|endoftext)\|>|<turn\|>|<eos>)\Z")
+_ANSWER_MARKERS = re.compile(
+    r"<\|(?:START_RESPONSE|END_RESPONSE|begin_of_box|end_of_box)\|>"
+    r"|<\|(?:open|close)\|>\s*(?:response|message)\s*<\|sep\|>")
+
+
+def split_thinking(text):
+    """Return (answer, thoughts). The answer is empty when the model never got past thinking."""
+    text = text.strip()
+    while token := _END_TOKEN.search(text[-20:]):
+        text = text[:-len(token[0])].rstrip()
+    thoughts, found = [], False
+    if messages := list(_MESSAGE.finditer(text)):
+        thoughts = [re.sub(r"<\|\w+\|>(?:assistant)?", "", text[:messages[0].start()])]
+        answer = ""
+        for m in messages:
+            if (m[1] or m[2] or "") in _ANSWER_CHANNELS:
+                answer += m[3]
+            else:
+                thoughts.append(m[3])
+        text = answer.strip()
+    elif lost := re.fullmatch(r"analysis(.*?)assistantfinal(.*)", text, re.S):  # gpt-oss, markers removed
+        thoughts, text = [lost[1]], lost[2].strip()
+    elif granite := _GRANITE.fullmatch(text):
+        thoughts, text = [granite[1]], (granite[2] or "").strip()
+    for opening, opening_anywhere, closing, block in _FORMATS:
+        end = closing.search(text)
+        if end and not opening_anywhere.search(text[:end.start()]):
+            # The chat template had already opened the block, so only the closing tag is in the answer.
+            thoughts.append(text[:end.start()])
+            text, found = text[end.end():].strip(), True
+        elif end and (blocks := block.findall(text)):  # without a closing tag this search is slow
+            thoughts += blocks
+            text, found = block.sub("", text).strip(), True
+        if start := opening.match(text):  # never closed: cut off while thinking
+            thoughts.append(text[start.end():])
+            text = ""
+    text = _ANSWER_MARKERS.sub("", text).strip()
+    if found and (wrapped := re.fullmatch(r"<(answer|response)>(.*?)(?:</\1>)?", text, re.S)):  # Hunyuan, Ernie
+        text = wrapped[2]
+    return text.removeprefix("thought\n").strip(), "\n\n".join(t.strip() for t in thoughts if t.strip())
+
+
 def _finish(reply):
-    # Servers without a reasoning parser leave the thoughts in the answer; some templates omit the opening tag.
-    match = re.match(r"\s*(?:<think(?:ing)?>)?(.*?)</think(?:ing)?>(.*)", reply.text, re.S)
-    if match:
-        reply.thinking += match[1].strip()
-        reply.text = match[2]
-    elif re.match(r"\s*<think(?:ing)?>", reply.text):
-        reply.thinking, reply.text = reply.thinking + reply.text, ""
-    reply.text = reply.text.strip()
+    reply.text, leaked = split_thinking(reply.text)
+    reply.thinking += leaked
     if not reply.text:
         if reply.finish == "length":
             raise LLMError("The model used all of max_tokens before it answered. Raise max_tokens or turn thinking off.")
@@ -472,6 +577,10 @@ async def run_chat(server, body, unload_after, interrupted=lambda: False, before
     details = _details(server, status, body, was_loaded, reply, started, seconds, memory)
     if failure:
         raise LLMError("\n".join([" | ".join([str(failure), *notes]), "", *details]))
+    if _wants_json(body):
+        reply.text, valid = _check_json(reply.text)
+        if not valid:
+            notes.insert(0, "NOT valid JSON")
     if reply.finish == "length":
         notes.insert(0, "CUT OFF at max_tokens")
     # Some models refuse "none"; others, such as Muse Glimmer on Infernix, quietly think a little anyway.
@@ -515,6 +624,8 @@ def _details(server, status, body, was_loaded, reply, started, seconds, memory):
     lines.append(f"Sent: {sum(map(len, system))} characters of instructions, "
                  f"{sum(len(p.get('text', '')) for p in parts)} of prompt, {images} image(s)")
     settings = {k: v for k, v in body.items() if k not in PROTECTED_FIELDS | {"stream_options"}}
+    if _wants_json(body):  # the schema is the user's own text
+        settings["response_format"] = body["response_format"]["type"]
     lines.append(f"Settings sent: {json.dumps(settings)}")
     return lines
 

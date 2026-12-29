@@ -8,8 +8,8 @@ Users read `README.md`; this file is for whoever changes the code.
 _Last verified: 2026-12-28_
 
 - **Status:** first version, 0.1.0. Not in the ComfyUI registry.
-- **Works:** both nodes, the panel buttons, server types in the list, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
-  against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text, repeat_penalty).
+- **Works:** both nodes, the panel buttons, server types in the list, JSON output, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
+  against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text, repeat_penalty, JSON).
 - **In progress:** nothing.
 - **Known gaps:** Ollama, llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
   text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
@@ -49,6 +49,11 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
   with 400); Ollama's `/v1` ignores `repeat_penalty`, `top_k` and `min_p`; LM Studio obeys only the name `repeat_penalty`.
   `fit_body` leaves out what a server lacks, and the info line names it. An HTTP 200 does not prove a setting works: compare
   answers at temperature 0.
+- **LM Studio refuses `json_object`** (HTTP 400), so "JSON" without a schema is sent there as a schema that allows any object.
+- **Thinking is split again here** even when the server did it: servers miss formats they do not know. The list in
+  `llm_client.py` follows vLLM's `vllm/reasoning` parsers; look there first for a new model. Tags that are ordinary words
+  (`<reason>`) count only at the start, so XML answers survive. Keep the looping-model speed test: a lazy regex without a
+  closing tag took 17 s. Thoughts without any marker cannot be told from an answer and are left in.
 - **Server types are display labels** (`options.getOptionLabel` on the widget), never part of the saved value. `detect`
   contacts only private-network servers without an API key, so opening a workflow does not send keys around to fill a list.
 - **Free VRAM comes from the NVIDIA driver (NVML).** On Windows `torch.cuda.mem_get_info` ignores other programs, such as

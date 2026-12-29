@@ -49,10 +49,14 @@ refuses the unload.
 - To skip the node with Bypass, connect the prompt from a text node. It then passes through unchanged.
 - **info** is a run report: time, tokens per second, free VRAM and RAM, settings sent. Hover over the status line to read
   it. Errors from the model include it too. Your prompt, the answer, the server's address and your key are left out.
-- **Show advanced inputs** has top_p, top_k, min_p, presence_penalty, repeat_penalty and the image size limit. Untouched,
+- **Thinking is kept out of the answer** and goes to its own output, also when the server does not recognise the model's
+  format. DeepSeek, Qwen, GLM, Mistral, Gemma, gpt-oss, Muse, Cohere, Kimi, Granite, Seed, Hunyuan and MiniMax styles are known.
+- **JSON answers:** under *Show advanced inputs*, set **output_format** to *JSON*, and describe the fields in
+  **json_schema** if you need exact ones. The status line tells you if the answer is not valid JSON.
+- **Show advanced inputs** also has top_p, top_k, min_p, three repetition penalties and the image size limit. Untouched,
   they are left to the server. Infernix has no repeat_penalty, and Ollama has no repeat_penalty, top_k or min_p here. If
   you set one anyway, the status line tells you it was not sent.
-- **extra_params** takes any other request field as JSON: `{"stop": ["###"], "response_format": {"type": "json_object"}}`.
+- **extra_params** takes any other request field as JSON: `{"stop": ["###"]}`.
 - **LoRA and context length** are set in the server, not here. See below.
 
 **EA LLM Unload** passes any value through and unloads everything on the chosen server.

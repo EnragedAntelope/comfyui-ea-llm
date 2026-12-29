@@ -180,6 +180,101 @@ def test_detect_names_each_kind_and_leaves_internet_servers_and_keys_alone(monke
     assert not {"cloud", "keyed"} & set(asked)
 
 
+HARMONY = "<|channel|>analysis<|message|>hmm<|end|><|start|>assistant<|channel|>final<|message|>fox"
+
+
+@pytest.mark.parametrize("text", [
+    "<think>hmm</think>fox", "hmm</think>\n\nfox", "<thinking>hmm</thinking>fox", "<THINK>hmm</THINK>fox",
+    "<reasoning>hmm</reasoning>fox", "hmm</reasoning>fox", "<reason>hmm</reason>fox", "<thought>hmm</thought>fox",
+    "<seed:think>hmm</seed:think>fox", "<mm:think>hmm</mm:think>fox", "<ifm|think_fast>hmm</ifm|think_fast>fox",
+    "<think:x1>hmm</think:x1>fox", "[THINK]hmm[/THINK]fox", "hmm[/THINK]fox",
+    "<|channel>thought\nhmm<channel|>fox<turn|>", "thought\nhmm<channel|>fox",
+    "<|START_THINKING|>hmm<|END_THINKING|><|START_RESPONSE|>fox<|END_RESPONSE|>",
+    "\u25c1think\u25b7hmm\u25c1/think\u25b7fox",
+    "<|open|>think<|sep|>hmm<|close|>think<|sep|><|open|>response<|sep|>fox<|close|>response<|sep|>",
+    "<think>\nhmm\n</think>\n<answer>\nfox\n</answer>", "<think>hmm</think><response>fox</response>",
+    "<think>hmm</think><|begin_of_box|>fox<|end_of_box|>",
+    "Here's my thought process: hmm Here is my response: fox",
+    HARMONY, HARMONY + "<|return|>", "<|start|>assistant" + HARMONY, HARMONY.replace("<|end|>", ""),
+    "hmm<|end|><|start|>assistant<|channel|>final<|message|>fox", "hmm<|end|>fox<|return|>",
+    "analysishmmassistantfinalfox",
+    "to=self<|message|>hmm<|eom|><|start|>assistant to=user<|message|>fox<|eot|>",
+    " to=self<|message|>hmm to=user<|message|>fox",
+])
+def test_every_known_thinking_format_is_split(text):
+    answer, thoughts = llm.split_thinking(text)
+    assert (answer, thoughts.removeprefix("thought\n")) == ("fox", "hmm")
+
+
+def test_several_thinking_blocks():
+    assert llm.split_thinking("<think>a</think>X <think>b</think>Y") == ("X Y", "a\n\nb")
+
+
+@pytest.mark.parametrize("text", [
+    "a red fox", "Use the <think> tag to mark thoughts.", '{"reason": "it is a fox"}', "A final analysis of the fox",
+    "<answer>fox</answer>", "<item><reason>red</reason></item>", "Here is my response: a fox", "I thought\nof a fox",
+    "<response><thought>x</thought></response>", "Write to=self in the header", "1 < 2 and [THINK] big",
+])
+def test_ordinary_answers_are_left_alone(text):
+    assert llm.split_thinking(text) == (text, "")
+
+
+@pytest.mark.parametrize("text", [
+    "<think>hmm", "[THINK]hmm", "<|channel>thought\nhmm", "<|channel|>analysis<|message|>hmm", "<reasoning>hmm",
+    "to=self<|message|>hmm", "Here is my thought process: hmm", "hmm</think>",
+])
+def test_cut_off_thoughts_are_never_the_answer(text):
+    assert llm.split_thinking(text) == ("", "hmm")
+
+
+@pytest.mark.parametrize("text", ["<think>" * 20000, "<|end|>" * 20000 + "x", "x" + "<|end|>" * 20000, "to=self " * 20000])
+def test_a_model_stuck_in_a_loop_cannot_hang_comfyui(text):
+    started = time.monotonic()
+    llm.split_thinking(text)
+    assert time.monotonic() - started < 2
+
+
+def test_typed_parts_from_mistral():
+    events = [{"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]}]},
+              {"content": [{"type": "text", "text": "fox"}]}, "stop"]
+    reply, _ = run(Fake("generic", events=events))
+    assert (reply.thinking, reply.text) == ("hmm", "fox")
+
+
+SCHEMA = '{"type": "object", "properties": {"title": {"type": "string"}}}'
+
+
+@pytest.mark.parametrize("api, schema, kind", [
+    ("generic", "", "json_object"), ("lmstudio", "", "json_schema"), ("ollama", SCHEMA, "json_schema"),
+])
+@pytest.mark.parametrize("answer, valid", [
+    ('{"title": "fox"}', True), ('```json\n{"title": "fox"}\n```', True), ('{"title": "fo', False),
+])
+def test_json_output(api, schema, kind, answer, valid):
+    fake = Fake(api, events=[{"content": answer}, "stop"])
+    reply, info = run(fake, body(output_format="JSON", json_schema=schema, instructions="Be brief"))
+    sent = fake.sent("/v1/chat/completions")[0]
+    assert sent["response_format"]["type"] == kind
+    if schema:
+        assert sent["response_format"]["json_schema"]["schema"] == json.loads(schema)
+    system = sent["messages"][0]["content"]
+    assert system.startswith("Be brief") and "JSON" in system
+    assert ("NOT valid JSON" in info) is not valid
+    if valid:
+        assert json.loads(reply.text) == {"title": "fox"}
+
+
+def test_text_output_ignores_the_schema_and_never_mentions_json():
+    b = body(json_schema=SCHEMA)
+    assert "response_format" not in b and len(b["messages"]) == 1
+
+
+def test_bad_schema_is_refused():
+    for bad in ("{", "[1]"):
+        with pytest.raises(llm.LLMError, match="json_schema"):
+            body(output_format="JSON", json_schema=bad)
+
+
 def test_cut_off_answer_is_flagged():
     _, info = run(Fake("generic", events=[{"content": "a red"}, "length"]))
     assert "CUT OFF" in info
@@ -187,13 +282,14 @@ def test_cut_off_answer_is_flagged():
 
 def test_report_has_the_facts_but_no_private_text():
     free = iter([20, 8, 20])
-    request = body(instructions="Be brief", top_p=0.9)
+    request = body(top_p=0.9, extra_params='{"response_format": {"type": "json_schema", "json_schema": {"x": "secret"}}}',
+                   instructions="Be brief")
     _, info = run(Fake("ollama"), request, free_memory=lambda: {"VRAM": next(free) * 2**30})
     for words in ("Server: fake (Ollama)", "Model: alpha (loaded for this run)", "to the first token", "7 out",
                   "20.0 GB before, 8.0 GB with the model, 20.0 GB at the end (about 12.0 GB used)",
                   "8 characters of instructions, 5 of prompt, 0 image(s)", '"top_p": 0.9'):
         assert words in info
-    for private in ("a fox", "Be brief", "a red fox", "127.0.0.1"):
+    for private in ("a fox", "Be brief", "a red fox", "127.0.0.1", "secret"):
         assert private not in info
 
 
@@ -252,7 +348,8 @@ def test_build_body():
     assert b["reasoning_effort"] == "none" and b["top_p"] == 0.9
     assert b["top_k"] == 0 and b["presence_penalty"] == 0.5
     assert not {"temperature", "seed", "min_p"} & b.keys()
-    assert not {"top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"} & body().keys()  # untouched options are not sent
+    assert not {"top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty",
+                "response_format"} & body().keys()  # untouched options are not sent
     for bad in ("{", "[1]", '{"messages": []}'):
         with pytest.raises(llm.LLMError):
             body(extra_params=bad)

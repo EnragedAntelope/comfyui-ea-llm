@@ -268,6 +268,9 @@
         -1,
         0,
         0,
+        0,
+        "text",
+        "",
         1536,
         ""
       ],
@@ -288,7 +291,10 @@
         "top_k": -1,
         "min_p": -1,
         "presence_penalty": 0,
+        "frequency_penalty": 0,
         "repeat_penalty": 0,
+        "output_format": "text",
+        "json_schema": "",
         "max_image_side": 1536,
         "extra_params": ""
       }

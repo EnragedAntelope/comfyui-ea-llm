@@ -16,6 +16,8 @@ Hover over the status line to read it.
 | "has no model named" | Press **Refresh** and pick a model from the list |
 | "used all of max_tokens" | Raise **max_tokens** |
 | The answer repeats itself | Raise **repeat_penalty** to 1.1, or **presence_penalty** to 1 on Infernix and Ollama |
+| Another node must read the answer | Set **output_format** to JSON, and list the fields in **json_schema** |
+| "NOT valid JSON" in the status line | Raise **max_tokens**, or try another model |
 | The answer never changes | Set **seed** to *randomize* |
 | The server refuses a field | Remove it in **extra_params**: `{"seed": null}` |
 | "NOT unloaded" in the status line | The reason follows it. Press **Unload** to try again |
