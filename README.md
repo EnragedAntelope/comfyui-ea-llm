@@ -57,8 +57,8 @@ Or start from the example in **Workflow > Browse Templates**.
 | [Basalt](https://github.com/jesdga95/basalt), Caldera | `localhost:8080` | yes |
 | Any other OpenAI-compatible API, such as vLLM, KoboldCpp or NInfer | press **+ Server** | no, and the node says so |
 
-LM Studio, Infernix and Ollama are tested with the real programs. llama.cpp, llama-swap, Strata and Basalt are so far
-tested only against simulated servers built from their source code, so [reports](https://github.com/EnragedAntelope/comfyui-ea-llm/issues) are very welcome.
+LM Studio, Infernix and Ollama are tested with the real programs. Strata and Basalt are tested with their real servers, but
+not yet with a real model. llama.cpp and llama-swap are so far tested only against simulated servers, so [reports](https://github.com/EnragedAntelope/comfyui-ea-llm/issues) are very welcome.
 
 ## More
 

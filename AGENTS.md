@@ -12,7 +12,8 @@ _Last verified: 2026-12-28_
   against real Infernix (Muse Glimmer NVFP4: text, image, JSON, unload, cancel during a load), real LM Studio (text, image, JSON,
   repeat_penalty, cancel) and real Ollama 0.40.26 (text, image, JSON, cancel, both unload paths).
 - **In progress:** nothing.
-- **Known gaps:** llama.cpp, llama-swap, Strata and Basalt are tested only against `tests/fakes.py`, not the real programs.
+- **Known gaps:** llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. Strata and Basalt
+  passed with their real servers and built-in mock engine (chat, unload, cancel, reload), but not with a real model.
   No live text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI, vLLM, NInfer and RustingStrata have no
   unload support here (RustingStrata has a route, but its status after an unload is unclear). Context length is not offered: only LM Studio takes it over its API.
 - **Deep docs:** `docs/guide.md` (for users).
