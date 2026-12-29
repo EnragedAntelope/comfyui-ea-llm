@@ -7,7 +7,7 @@ Users read `README.md` and `docs/guide.md`; this file is for whoever changes the
 
 _Last verified: 2026-12-28_
 
-- **Status:** first version, 0.1.0. Not in the ComfyUI registry.
+- **Status:** main is v0.1.0, the first version. Registry state: `https://api.comfy.org/nodes/comfyui-ea-llm`.
 - **Works:** both nodes, the panel buttons, server types in the list, JSON output, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
   against real Infernix (Muse Glimmer NVFP4: text, image, JSON, unload, cancel during a load), real LM Studio (text, image, JSON,
   repeat_penalty, cancel) and real Ollama 0.40.26 (text, image, JSON, cancel, both unload paths).

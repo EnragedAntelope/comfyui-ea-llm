@@ -19,6 +19,8 @@ Works with **LM Studio, Ollama, llama.cpp, llama-swap, Infernix** and any OpenAI
 
 ## Install
 
+In ComfyUI Manager, search for **EA LLM**. Or:
+
 ```
 cd ComfyUI/custom_nodes
 git clone https://github.com/EnragedAntelope/comfyui-ea-llm
