@@ -45,6 +45,11 @@ def test_models_lists_names_but_never_the_address(routes, tmp_path):
     assert "127.0.0.1" not in str(data)
 
 
+def test_detect_gives_kinds_but_never_the_address(routes, tmp_path):
+    status, data = call(routes, "/ea_llm/detect", {}, tmp_path, fake=Fake("infernix"))
+    assert (status, data) == (200, {"kinds": {"fake": "Infernix"}})
+
+
 def test_load_and_unload(routes, tmp_path):
     fake = Fake("llamacpp", loaded=["alpha"])
     assert call(routes, "/ea_llm/unload", {"server": "fake", "model": "alpha"}, tmp_path, fake=fake)[0] == 200
@@ -57,7 +62,7 @@ def test_load_and_unload(routes, tmp_path):
     {"Sec-Fetch-Site": "same-site"},
     {"Content-Type": "text/plain"},
 ])
-@pytest.mark.parametrize("path", ["models", "load", "unload", "servers"])
+@pytest.mark.parametrize("path", ["models", "detect", "load", "unload", "servers"])
 def test_other_pages_are_refused(routes, tmp_path, path, headers):
     status, _ = call(routes, f"/ea_llm/{path}", {"url": "nas:1", "name": "x"}, tmp_path, headers)
     assert status == 403

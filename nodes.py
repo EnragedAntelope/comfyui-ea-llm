@@ -159,12 +159,16 @@ class EALLMChat(io.ComfyNode):
                                        "temperature. -1 leaves it to the server. OpenAI refuses this field."),
                 io.Float.Input("presence_penalty", default=0.0, min=-2.0, max=2.0, step=0.1, advanced=True,
                                tooltip="Above 0 discourages repetition. Try 0.5 to 1.5 if an answer loops."),
+                io.Float.Input("repeat_penalty", default=0.0, min=0.0, max=2.0, step=0.05, advanced=True,
+                               tooltip="Above 1 discourages repetition; 1.05 to 1.2 is usual and 1 is none. "
+                                       "0 leaves it to the server. Infernix and Ollama do not have it: use "
+                                       "presence_penalty there. OpenAI refuses this field."),
                 io.Int.Input("max_image_side", default=1536, min=256, max=4096, step=64, advanced=True,
                              tooltip="Images are shrunk to this many pixels on the long side before sending. "
                                      "Smaller is faster and needs less memory; larger shows fine detail."),
                 io.String.Input("extra_params", multiline=True, default="", advanced=True,
                                 placeholder='{"stop": ["###"]}',
-                                tooltip="Any other request field as JSON: stop, repeat_penalty, response_format... "
+                                tooltip="Any other request field as JSON: stop, frequency_penalty, response_format... "
                                         "Use null to remove a field your server refuses."),
                 io.Image.Input("images", optional=True,
                                tooltip="One image or a batch, for models that can see. Sent without metadata."),
@@ -187,14 +191,15 @@ class EALLMChat(io.ComfyNode):
 
     @classmethod
     def execute(cls, prompt, task, instructions, server, model, thinking, temperature, max_tokens, seed,
-                unload_after, free_comfy_vram, top_p, top_k, min_p, presence_penalty, max_image_side, extra_params,
-                images=None):
+                unload_after, free_comfy_vram, top_p, top_k, min_p, presence_penalty, repeat_penalty,
+                max_image_side, extra_params, images=None):
         urls = _image_urls(images, max_image_side)
         if not prompt.strip() and not urls:
             raise llm.LLMError("The prompt is empty.")
         body = llm.build_body(
             model, prompt, "\n\n".join(filter(None, [TASKS[task], instructions.strip()])), urls,
-            thinking, temperature, max_tokens, seed, top_p, top_k, min_p, presence_penalty, extra_params,
+            thinking, temperature, max_tokens, seed, top_p, top_k, min_p, presence_penalty, repeat_penalty,
+            extra_params,
         )
         try:
             reply, info = llm.run_sync(llm.run_chat(

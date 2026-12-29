@@ -29,7 +29,11 @@ Restart ComfyUI. The nodes are under **EA/LLM**. Open **Workflow > Browse Templa
 | llama-swap | `localhost:8080` | yes |
 | Any other OpenAI-compatible API | add it | no, the node tells you |
 
-The kind of server is detected for you. Press **+ Server** on the node to add one, for example `192.168.1.20:1234`.
+The server list shows what answers at each address, for example `localhost:1234 - LM Studio`. Only the name is saved in the
+workflow. To find out, the node sends a few small requests, without any prompt, to the servers on your list that are on your
+own network. A server on the internet, or one with an API key, is contacted only when you pick it.
+
+Press **+ Server** on the node to add one, for example `192.168.1.20:1234`.
 Plain `http://` is accepted only for your own network; servers on the internet need `https://`.
 
 **Infernix on another computer:** in its launcher, turn on **Settings > Launcher server > llama.cpp endpoints**, or it
@@ -45,8 +49,9 @@ refuses the unload.
 - To skip the node with Bypass, connect the prompt from a text node. It then passes through unchanged.
 - **info** is a run report: time, tokens per second, free VRAM and RAM, settings sent. Hover over the status line to read
   it. Errors from the model include it too. Your prompt, the answer, the server's address and your key are left out.
-- **Show advanced inputs** has top_p, top_k, min_p, presence_penalty and the image size limit. Untouched, they are left
-  to the server.
+- **Show advanced inputs** has top_p, top_k, min_p, presence_penalty, repeat_penalty and the image size limit. Untouched,
+  they are left to the server. Infernix has no repeat_penalty, and Ollama has no repeat_penalty, top_k or min_p here. If
+  you set one anyway, the status line tells you it was not sent.
 - **extra_params** takes any other request field as JSON: `{"stop": ["###"], "response_format": {"type": "json_object"}}`.
 - **LoRA and context length** are set in the server, not here. See below.
 

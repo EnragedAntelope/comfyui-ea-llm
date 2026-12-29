@@ -138,6 +138,48 @@ def test_model_that_cannot_stop_thinking_still_answers(options):
     assert reply.text == "a red fox" and "cannot turn thinking off" in info
 
 
+@pytest.mark.parametrize("api, sent, missing", [
+    ("lmstudio", {"repeat_penalty": 1.1, "top_k": 5}, None),
+    ("llamacpp", {"repeat_penalty": 1.1, "top_k": 5}, None),
+    ("llamaswap", {"repeat_penalty": 1.1, "top_k": 5}, None),
+    ("generic", {"repeat_penalty": 1.1, "repetition_penalty": 1.1, "top_k": 5}, None),
+    ("infernix", {"top_k": 5}, "Infernix has no repeat_penalty"),
+    ("ollama", {}, "Ollama has no repeat_penalty, top_k"),
+])
+def test_each_server_gets_the_settings_it_has_and_the_user_hears_about_the_rest(api, sent, missing):
+    fake = Fake(api)
+    _, info = run(fake, body(repeat_penalty=1.1, top_k=5))
+    request = fake.sent("/v1/chat/completions")[0]
+    assert {k: v for k, v in request.items() if k in ("repeat_penalty", "repetition_penalty", "top_k")} == sent
+    assert (missing in info.splitlines()[0]) if missing else ("not sent" not in info)
+
+
+def test_detect_names_each_kind_and_leaves_internet_servers_and_keys_alone(monkeypatch):
+    monkeypatch.setattr(llm, "DETECT_WAIT_S", 1)
+    asked = []
+    fetch = llm.fetch_status
+
+    async def watched(server):
+        asked.append(server["name"])
+        if server["name"] == "odd":
+            raise KeyError("nonsense")
+        if server["name"] == "slow":
+            await asyncio.sleep(30)
+        return await fetch(server)
+    monkeypatch.setattr(llm, "fetch_status", watched)
+
+    async def go():
+        async with Fake("lmstudio") as a, Fake("infernix") as b:
+            near = "http://127.0.0.1:9/v1"
+            return await llm.detect({s["name"]: s for s in [
+                {**a.config, "name": "a"}, {**b.config, "name": "b"}, {"name": "off", "url": near},
+                {"name": "odd", "url": near}, {"name": "slow", "url": near},
+                {"name": "cloud", "url": "https://example.com/v1"}, {"name": "keyed", "url": near, "api_key_env": "K"},
+            ]})
+    assert asyncio.run(go()) == {"a": "LM Studio", "b": "Infernix", "off": "no answer", "odd": "", "slow": "no answer"}
+    assert not {"cloud", "keyed"} & set(asked)
+
+
 def test_cut_off_answer_is_flagged():
     _, info = run(Fake("generic", events=[{"content": "a red"}, "length"]))
     assert "CUT OFF" in info
@@ -210,7 +252,7 @@ def test_build_body():
     assert b["reasoning_effort"] == "none" and b["top_p"] == 0.9
     assert b["top_k"] == 0 and b["presence_penalty"] == 0.5
     assert not {"temperature", "seed", "min_p"} & b.keys()
-    assert not {"top_p", "top_k", "min_p", "presence_penalty"} & body().keys()  # untouched options are not sent
+    assert not {"top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"} & body().keys()  # untouched options are not sent
     for bad in ("{", "[1]", '{"messages": []}'):
         with pytest.raises(llm.LLMError):
             body(extra_params=bad)

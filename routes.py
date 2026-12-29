@@ -60,6 +60,9 @@ def register(routes, servers_file):
             "models": [{"id": m, "loaded": status.is_loaded(m)} for m in status.models],
         }
 
+    async def detect(request, body):
+        return {"kinds": await llm.detect(llm.load_servers(servers_file))}
+
     async def load(request, body):
         await llm.load_now(llm.get_server(servers_file, body.get("server")), str(body.get("model")))
         return {}
@@ -75,8 +78,9 @@ def register(routes, servers_file):
         llm.add_server(servers_file, body.get("name", ""), body.get("url", ""))
         return {"servers": list(llm.load_servers(servers_file))}
 
-    # POST even for the read-only one: it makes this computer contact a server, so it gets the same checks.
+    # POST even for the read-only ones: they make this computer contact a server, so they get the same checks.
     post("/ea_llm/models", models)
+    post("/ea_llm/detect", detect)
     post("/ea_llm/load", load)
     post("/ea_llm/unload", unload)
     post("/ea_llm/servers", add)

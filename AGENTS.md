@@ -8,8 +8,8 @@ Users read `README.md`; this file is for whoever changes the code.
 _Last verified: 2026-12-28_
 
 - **Status:** first version, 0.1.0. Not in the ComfyUI registry.
-- **Works:** both nodes, the panel buttons, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
-  against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text).
+- **Works:** both nodes, the panel buttons, server types in the list, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
+  against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text, repeat_penalty).
 - **In progress:** nothing.
 - **Known gaps:** Ollama, llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
   text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
@@ -44,7 +44,13 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
 - **"Thinking off" is a request, not a guarantee.** Some models refuse `reasoning_effort: "none"` (HTTP 400, retried
   without it) and Muse Glimmer on Infernix thinks at "low" anyway. The info line reports both.
 - **Sampling options are sent only when changed.** Servers tune their own defaults per model, and OpenAI refuses unknown
-  fields such as `top_k`. Infernix refuses a repetition penalty, so the node offers `presence_penalty`, which all accept.
+  fields such as `top_k`. `presence_penalty` is the only repetition control that all of them accept.
+- **Servers drop settings silently.** Infernix answers 200 to `repeat_penalty` and ignores it (it refuses `repetition_penalty`
+  with 400); Ollama's `/v1` ignores `repeat_penalty`, `top_k` and `min_p`; LM Studio obeys only the name `repeat_penalty`.
+  `fit_body` leaves out what a server lacks, and the info line names it. An HTTP 200 does not prove a setting works: compare
+  answers at temperature 0.
+- **Server types are display labels** (`options.getOptionLabel` on the widget), never part of the saved value. `detect`
+  contacts only private-network servers without an API key, so opening a workflow does not send keys around to fill a list.
 - **Free VRAM comes from the NVIDIA driver (NVML).** On Windows `torch.cuda.mem_get_info` ignores other programs, such as
   the LLM server. VRAM and RAM are reported only when the server runs on this computer.
 - **The run report must not hold the prompt, the answer, an address or a key.** Users paste it into issues; a test checks it.

@@ -19,12 +19,13 @@ async function post(path, body) {
 
 // A workflow with many nodes asks each server once, not once per node.
 const recent = new Map();
-function fetchModels(server, fresh) {
-    if (fresh || !recent.has(server)) {
-        recent.set(server, post("models", { server }));
-        setTimeout(() => recent.delete(server), 3000);
+function once(path, body, fresh) {
+    const key = path + JSON.stringify(body);
+    if (fresh || !recent.has(key)) {
+        recent.set(key, post(path, body));
+        setTimeout(() => recent.delete(key), 3000);
     }
-    return recent.get(server);
+    return recent.get(key);
 }
 
 const widget = (node, name) => node.widgets?.find((w) => w.name === name);
@@ -38,6 +39,26 @@ function allNodes() {
     return graphs.flatMap((g) => g.nodes ?? []).filter((n) => NODES.includes(n.comfyClass));
 }
 
+// Server name -> its type. Shown in the list only: the workflow saves the plain name.
+const kinds = new Map();
+function showKinds(found) {
+    for (const [name, kind] of Object.entries(found)) kinds.set(name, kind);
+    for (const node of allNodes()) {
+        // A new function each time, so Nodes 2.0 notices the change.
+        widget(node, "server").options.getOptionLabel = (name) =>
+            kinds.get(name) ? `${name} - ${kinds.get(name)}` : String(name ?? "");
+    }
+    app.graph.setDirtyCanvas(true);
+}
+
+async function detect(fresh = false) {
+    try {
+        showKinds((await once("detect", {}, fresh)).kinds);
+    } catch (error) {
+        console.warn("[EA LLM] Server types not shown:", error.message); // the list still works without them
+    }
+}
+
 async function refresh(node, fresh = false) {
     const ui = node.eaLLM;
     const server = widget(node, "server").value;
@@ -45,13 +66,14 @@ async function refresh(node, fresh = false) {
     ui.status.textContent = "Checking server...";
     let data;
     try {
-        data = await fetchModels(server, fresh);
+        data = await once("models", { server }, fresh);
     } catch (error) {
         if (server !== widget(node, "server").value) return;
         ui.status.textContent = error.message;
         model.options.values = [model.value]; // not the previous server's list
         return;
     }
+    showKinds({ [server]: data.api });
     if (server !== widget(node, "server").value) return; // switched while waiting
     const ids = data.models.map((m) => m.id);
     const known = model.value === PICK_MODEL || ids.includes(model.value);
@@ -100,6 +122,7 @@ async function addServer(node) {
         const server = widget(node, "server");
         server.value = servers.at(-1); // as stored: trimmed and shortened
         server.callback?.(server.value);
+        detect(true);
     } catch (error) {
         toast("error", error.message);
     }
@@ -138,7 +161,10 @@ function buildPanel(node) {
     row.append(
         load,
         unload,
-        button("Refresh", "Read the server's model list again", () => refresh(node, true)),
+        button("Refresh", "Look for servers and models again", () => {
+            detect(true);
+            refresh(node, true);
+        }),
         button("+ Server", "Add another LLM server", () => addServer(node))
     );
     panel.append(row, status, output);
@@ -153,6 +179,8 @@ function buildPanel(node) {
 app.registerExtension({
     name: "EA.LLM",
     nodeCreated(node) {
+        if (!NODES.includes(node.comfyClass)) return;
+        setTimeout(detect, 0); // once the node is in the graph
         if (node.comfyClass !== CHAT) return;
         buildPanel(node);
 

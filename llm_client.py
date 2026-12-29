@@ -30,7 +30,10 @@ DEFAULT_SERVERS = [
     {"name": "localhost:8080", "url": "http://127.0.0.1:8080/v1"},
 ]
 PROTECTED_FIELDS = {"model", "messages", "stream"}
+# Accepted with HTTP 200 and then ignored, so the node has to say it. Every other server here has them all.
+IGNORED_FIELDS = {"infernix": {"repeat_penalty"}, "ollama": {"repeat_penalty", "top_k", "min_p"}}
 UNLOAD_WAIT_S = 30
+DETECT_WAIT_S = 3
 # Long enough for a big model to load from a slow disk; the user can cancel at any time.
 READ_TIMEOUT_S = 600
 
@@ -277,7 +280,7 @@ async def _send_unload(session, server, status, model):
 
 
 def build_body(model, prompt, instructions="", images=(), thinking="off", temperature=0.7, max_tokens=4096,
-               seed=0, top_p=-1, top_k=-1, min_p=-1, presence_penalty=0, extra_params=""):
+               seed=0, top_p=-1, top_k=-1, min_p=-1, presence_penalty=0, repeat_penalty=0, extra_params=""):
     content = prompt
     if images:
         content = [{"type": "image_url", "image_url": {"url": u}} for u in images]
@@ -296,6 +299,8 @@ def build_body(model, prompt, instructions="", images=(), thinking="off", temper
     body.update({k: v for k, v in options.items() if v >= 0})
     if presence_penalty:
         body["presence_penalty"] = presence_penalty
+    if repeat_penalty:
+        body["repeat_penalty"] = repeat_penalty
     if thinking != "model default":
         body["reasoning_effort"] = "none" if thinking == "off" else thinking
     if extra_params.strip():
@@ -310,6 +315,15 @@ def build_body(model, prompt, instructions="", images=(), thinking="off", temper
         # null removes a field the node sends, for servers that refuse it.
         body = {k: v for k, v in {**body, **extra}.items() if v is not None}
     return body
+
+
+def fit_body(body, api):
+    """Return the body as this kind of server understands it, and the names of the settings it does not have."""
+    missing = sorted(IGNORED_FIELDS.get(api, set()) & body.keys())
+    body = {k: v for k, v in body.items() if k not in missing}
+    if api == "generic" and "repeat_penalty" in body:  # vLLM and OpenRouter call it repetition_penalty
+        body = {"repetition_penalty": body["repeat_penalty"], **body}
+    return body, missing
 
 
 @dataclass
@@ -433,9 +447,12 @@ async def run_chat(server, body, unload_after, interrupted=lambda: False, before
         if status.api == "lmstudio" and unload_after:
             # Backstop: a load that is cancelled halfway finishes later, when nobody is left to unload it.
             body = {"ttl": 60, **body}
+        body, missing = fit_body(body, status.api)
         measure("before")
         started = time.monotonic()
         notes, failure, reply = [], None, None
+        if missing:
+            notes.append(f"not sent, {API_LABELS[status.api]} has no {', '.join(missing)}")
         try:
             reply = await _until_cancelled(chat(session, server, body), interrupted)
         except LLMError as e:
@@ -518,6 +535,19 @@ async def _until_cancelled(coro, interrupted):
 async def fetch_status(server):
     async with _session(server) as session:
         return await get_status(session, server)
+
+
+async def detect(servers):
+    """Name -> kind, for the server list. Internet servers and servers with a key wait until the user picks them."""
+    async def kind(server):
+        try:
+            return API_LABELS[(await asyncio.wait_for(fetch_status(server), DETECT_WAIT_S)).api]
+        except (ServerOffline, asyncio.TimeoutError):
+            return "no answer"
+        except Exception:  # one odd program on a port must not hide the others; picking it shows the reason
+            return ""
+    near = [s for s in servers.values() if _is_private(urlsplit(s["url"]).hostname) and not s.get("api_key_env")]
+    return dict(zip([s["name"] for s in near], await asyncio.gather(*map(kind, near)), strict=True))
 
 
 async def unload_now(server, model=None):
