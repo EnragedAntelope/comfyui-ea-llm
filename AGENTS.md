@@ -1,7 +1,7 @@
 # AGENTS.md - comfyui-ea-llm
 
 ComfyUI nodes that call OpenAI-compatible LLM servers, mainly for prompt enhancement, and unload the model right after.
-Users read `README.md`; this file is for whoever changes the code.
+Users read `README.md` and `docs/guide.md`; this file is for whoever changes the code.
 
 ## Current state
 
@@ -14,7 +14,7 @@ _Last verified: 2026-12-28_
 - **Known gaps:** Ollama, llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
   text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
   length is not offered: only LM Studio takes it over its API. No publish workflow yet.
-- **Deep docs:** none beyond this file.
+- **Deep docs:** `docs/guide.md` (for users).
 
 ## Commands
 
@@ -30,6 +30,7 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
 
 - `llm_client.py`: everything that talks to servers. No ComfyUI imports.
 - `nodes.py`: the two V3 nodes. `routes.py`: what the panel buttons call. `web/ea_llm.js`: the panel.
+- `README.md` is the pitch and stays short; details for users go in `docs/guide.md`.
 - `web/docs/`: in-app help, one file per node ID. `tests/fakes.py`: a stand-in for each server.
 
 ## Decisions to keep

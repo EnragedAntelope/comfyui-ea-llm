@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-ea-llm"
-description = "Enhance prompts and describe images with your own LLM server, then unload the model at once so your VRAM is free for the sampler. Works with Infernix, LM Studio, Ollama, llama.cpp, llama-swap and any OpenAI-compatible API."
+description = "Turn a short idea or an image into a full prompt with your own local LLM, then get the VRAM back before the sampler starts. Confirmed unload, or keep it loaded. Works with LM Studio, Ollama, llama.cpp, llama-swap, Infernix and any OpenAI-compatible API."
 version = "0.1.0"
 license = { file = "LICENSE" }
 readme = "README.md"

@@ -118,7 +118,8 @@ class EALLMChat(io.ComfyNode):
             category=CATEGORY,
             description="Improve a prompt, describe an image or ask anything, using your own LLM server. "
                         "Loads the model when needed and can unload it as soon as the answer is in.",
-            search_aliases=["prompt enhancer", "infernix", "lm studio", "ollama", "llama.cpp", "openai", "caption"],
+            search_aliases=["prompt enhancer", "image to prompt", "caption", "vlm", "local llm", "infernix", "lm studio",
+                            "ollama", "llama.cpp", "llama-swap", "openai", "openrouter"],
             has_intermediate_output=True,
             inputs=[
                 # prompt stays the first text input, so a bypassed node passes it through.
