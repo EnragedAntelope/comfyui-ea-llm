@@ -136,7 +136,7 @@ class EALLMChat(io.ComfyNode):
             description="Improve a prompt, describe an image or ask anything, using your own LLM server. "
                         "Loads the model when needed and can unload it as soon as the answer is in.",
             search_aliases=["prompt enhancer", "image to prompt", "caption", "danbooru tags", "vlm", "local llm", "infernix", "lm studio",
-                            "ollama", "llama.cpp", "llama-swap", "openai", "openrouter"],
+                            "ollama", "llama.cpp", "llama-swap", "strata", "basalt", "openai", "openrouter"],
             has_intermediate_output=True,
             inputs=[
                 # prompt stays the first text input, so a bypassed node passes it through.
@@ -261,7 +261,7 @@ class EALLMUnload(io.ComfyNode):
             category=CATEGORY,
             description="Unloads every model on an LLM server when the value passes through. Place it after several "
                         "EA LLM Chat nodes set to 'keep loaded', and before the sampler.",
-            search_aliases=["free vram", "unload model", "infernix", "lm studio", "ollama"],
+            search_aliases=["free vram", "unload model", "infernix", "lm studio", "ollama", "strata", "basalt"],
             inputs=[
                 io.MatchType.Input("value", template=kind, tooltip="Anything. It comes out unchanged."),
                 _server_input(),

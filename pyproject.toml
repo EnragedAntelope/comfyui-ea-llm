@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-ea-llm"
-description = "Turn a short idea or an image into a full prompt with your own local LLM, then get the VRAM back before the sampler starts. Confirmed unload, or keep it loaded. Works with LM Studio, Ollama, llama.cpp, llama-swap, Infernix and any OpenAI-compatible API."
-version = "0.1.0"
+description = "Turn a short idea or an image into a full prompt with your own local LLM, then get the VRAM back before the sampler starts. Confirmed unload, or keep it loaded. Works with LM Studio, Ollama, llama.cpp, llama-swap, Strata, Basalt, Infernix and any OpenAI-compatible API."
+version = "0.2.0"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.10"
