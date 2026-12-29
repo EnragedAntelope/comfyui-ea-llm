@@ -477,7 +477,7 @@ def _part_text(parts):
 
 # Most servers move thoughts to their own field. When one does not know the model, they arrive inside the answer.
 # Formats checked on 2026-12-28 against the reasoning parsers of vLLM and llama.cpp.
-_THINK = r"(?:seed:|mm:|ifm\|)?think(?:ing|_fast|_faster)?(?::[^\s>]+)?"  # Seed, MiniMax, K2 and Hunyuan variants
+_THINK = r"(?:seed:|mm:|ifm\|)?think(?:ing|_fast|_faster)?(?::[^\s<>]+)?"  # Seed, MiniMax, K2 and Hunyuan variants
 _FORMATS = [[re.compile(p, re.I | re.S) for p in (a, a.removeprefix(r"\A"), b, f"(?:{a})(.*?)(?:{b})")] for a, b in [
     (rf"<{_THINK}>", rf"</{_THINK}>"),  # DeepSeek, Qwen, GLM, Nemotron and most others
     (r"\[THINK\]", r"\[/THINK\]"),  # Mistral
@@ -542,7 +542,9 @@ def split_thinking(text, already_split=False):
                 text = (block.sub("", head) + tail).strip()
                 already_split, ends = True, list(closing.finditer(text))
                 found = True
-        if ends and not opening_anywhere.search(text, 0, ends[-1].start()):
+        if ends and (still_open := opening_anywhere.search(text)):
+            ends = [e for e in ends if e.end() <= still_open.start()]  # the later ones belong to the answer
+        if ends:
             # Closing tags on their own: the chat template had already opened the block, or the model nested or
             # repeated its tags. Those after the answer mean nothing; everything before the last other one is thinking.
             stop = len(text)

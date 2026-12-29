@@ -247,7 +247,7 @@ XML = "<reason>red</reason><score>5</score>"
 
 
 @pytest.mark.parametrize("text", ["<think>hmm</think>" + XML, "<reasoning>hmm</reasoning>" + XML,
-                                  HARMONY.replace("fox", XML)])
+                                  HARMONY.replace("fox", XML), "hmm</reasoning>" + XML])
 def test_xml_answer_after_thinking_keeps_its_own_tags(text):
     assert llm.split_thinking(text) == (XML, "hmm")
 
@@ -281,7 +281,8 @@ def test_cut_off_thoughts_are_never_the_answer(text):
 
 @pytest.mark.parametrize("text", ["<think>a</think>" + "<think>" * 20000, "[THINK]a[/THINK]b" + "[THINK]" * 20000,
                                   "<think>" * 20000, "<|end|>" * 20000 + "x", "x" + "<|end|>" * 20000, "to=self " * 20000,
-                                  "x" + "</think>" * 20000, "<|message|><|channel|>" + "a" * 20000])
+                                  "x" + "</think>" * 20000, "<|message|><|channel|>" + "a" * 20000,
+                                  "</think:" * 20000])
 def test_a_model_stuck_in_a_loop_cannot_hang_comfyui(text):
     started = time.monotonic()
     llm.split_thinking(text)
