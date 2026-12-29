@@ -59,7 +59,8 @@ in the node.
 ## Thinking models
 
 Thinking is kept out of the answer and goes to its own output, also when the server does not recognise the model's format.
-DeepSeek, Qwen, GLM, Mistral, Gemma, gpt-oss, Muse, Cohere, Kimi, Granite, Seed, Hunyuan and MiniMax styles are known.
+DeepSeek, Qwen, GLM, Mistral, Gemma, gpt-oss, Muse, Cohere, Kimi, Granite, Seed, Hunyuan, MiniMax and Apriel styles are
+known.
 
 Some models always think a little, even with thinking off. The node says so. If an answer is cut off, raise **max_tokens**.
 

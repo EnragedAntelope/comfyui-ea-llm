@@ -3,7 +3,7 @@
 **One GPU? Let your LLM and your image model take turns.** Type a short idea, your own local LLM turns it into a full
 prompt, and its VRAM is free again before the sampler starts.
 
-Works with **LM Studio, Ollama, llama.cpp, llama-swap, Infernix** and any OpenAI-compatible API.
+Works with **LM Studio, Ollama, llama.cpp, llama-swap, Strata, Basalt, Infernix** and any OpenAI-compatible API.
 
 ![EA LLM Chat turning "a red fox in fresh snow" into a full prompt](docs/ea-llm-chat.png)
 
@@ -53,10 +53,12 @@ Or start from the example in **Workflow > Browse Templates**.
 | Ollama | `localhost:11434` | yes |
 | llama.cpp (router mode) | `localhost:8080` | yes |
 | llama-swap | `localhost:8080` | yes |
-| Any other OpenAI-compatible API | press **+ Server** | no, and the node says so |
+| [Strata](https://github.com/Niko1221/Strata), PolyStrata | `localhost:8080` | yes |
+| [Basalt](https://github.com/jesdga95/basalt), Caldera | `localhost:8080` | yes |
+| Any other OpenAI-compatible API, such as vLLM, KoboldCpp or NInfer | press **+ Server** | no, and the node says so |
 
-LM Studio, Infernix and Ollama are tested with the real programs. llama.cpp and llama-swap are so far tested only against
-simulated servers, so [reports](https://github.com/EnragedAntelope/comfyui-ea-llm/issues) are very welcome.
+LM Studio, Infernix and Ollama are tested with the real programs. Strata and Basalt are tested with their real servers, but
+not yet with a real model. llama.cpp and llama-swap are so far tested only against simulated servers, so [reports](https://github.com/EnragedAntelope/comfyui-ea-llm/issues) are very welcome.
 
 ## More
 

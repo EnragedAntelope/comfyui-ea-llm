@@ -7,14 +7,15 @@ Users read `README.md` and `docs/guide.md`; this file is for whoever changes the
 
 _Last verified: 2026-12-28_
 
-- **Status:** main is v0.1.0, the first version. Registry state: `https://api.comfy.org/nodes/comfyui-ea-llm`.
+- **Status:** main is v0.2.0. Registry state: `https://api.comfy.org/nodes/comfyui-ea-llm`.
 - **Works:** both nodes, the panel buttons, server types in the list, JSON output, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
   against real Infernix (Muse Glimmer NVFP4: text, image, JSON, unload, cancel during a load), real LM Studio (text, image, JSON,
   repeat_penalty, cancel) and real Ollama 0.40.26 (text, image, JSON, cancel, both unload paths).
 - **In progress:** nothing.
-- **Known gaps:** llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
-  text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
-  length is not offered: only LM Studio takes it over its API.
+- **Known gaps:** llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. Strata and Basalt
+  passed with their real servers and built-in mock engine (chat, unload, cancel, reload), but not with a real model.
+  No live text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI, vLLM, NInfer and RustingStrata have no
+  unload support here (RustingStrata has a route, but its status after an unload is unclear). Context length is not offered: only LM Studio takes it over its API.
 - **Deep docs:** `docs/guide.md` (for users).
 
 ## Commands
@@ -43,6 +44,9 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
 - **LM Studio answers unknown routes with HTTP 200 and an error body.** Detect servers by content, never by status code.
 - **Infernix has two unload routes.** `/models/unload` names the model but is off by default (404). `/launcher/api/unload`
   always answers this computer but unloads whatever is loaded, so it is used only after checking which model that is.
+- **Strata and Basalt copy llama.cpp's model list**, so they are told apart by `service` in `/health`; PolyStrata and
+  Caldera send the same names. Strata has only `/unload`, Basalt has `/models/unload`. Both answer 409 while a request,
+  also one just cancelled, is winding down, so `unload` asks again until the time limit.
 - **"Thinking off" is a request, not a guarantee.** Some models refuse `reasoning_effort: "none"` (HTTP 400, retried
   without it) and Muse Glimmer on Infernix thinks at "low" anyway. The info line reports both.
 - **Sampling options are sent only when changed.** Servers tune their own defaults per model, and OpenAI refuses unknown
@@ -55,7 +59,9 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
 - **Thinking is split again here** even when the server did it: servers miss formats they do not know. The list in
   `llm_client.py` follows vLLM's `vllm/reasoning` parsers; look there first for a new model. Tags that are ordinary words
   (`<reason>`) count only at the start, so XML answers survive. Keep the looping-model speed test: a lazy regex without a
-  closing tag took 17 s, and so did opening tags after the last closing one. Thoughts without any marker cannot be told from an answer and are left in.
+  closing tag took 17 s, and so did opening tags after the last closing one. A stray closing tag makes everything before
+  it thinking, unless only the end of the answer follows: a leaked thought in a prompt is worse than losing an answer that
+  quotes `</think>`. Once the thinking is out, by the server or here, the ordinary-word tags belong to the answer. Thoughts without any marker cannot be told from an answer and are left in.
 - **Server types are display labels** (`options.getOptionLabel` on the widget), never part of the saved value. `detect`
   contacts only private-network servers without an API key, so opening a workflow does not send keys around to fill a list.
 - **A node picks a server or model by itself only while nothing is chosen:** the model still says "(pick a model)", or an

@@ -6,7 +6,7 @@ import llm_client as llm
 import pytest
 from fakes import Fake
 
-UNLOADERS = ["infernix", "lmstudio", "ollama", "llamacpp", "llamaswap"]
+UNLOADERS = ["infernix", "lmstudio", "ollama", "llamacpp", "llamaswap", "strata", "basalt"]
 
 
 def body(model="alpha", **kw):
@@ -22,8 +22,8 @@ def run(fake, request=None, unload_after=True, **kw):
 
 @pytest.mark.parametrize("api", UNLOADERS)
 def test_each_server_is_recognised_and_only_our_model_is_unloaded(api):
-    # Infernix holds one model at a time; the others may hold someone else's as well.
-    others = set() if api == "infernix" else {"beta"}
+    # Infernix and Strata hold one model at a time; the others may hold someone else's as well.
+    others = set() if api in ("infernix", "strata") else {"beta"}
     fake = Fake(api, loaded=others)
     reply, info = run(fake)
     assert (reply.text, reply.tokens) == ("a red fox", 7)
@@ -70,6 +70,30 @@ def test_ollama_latest_suffix_is_the_same_model():
         async with fake:
             return await llm.unload_now(fake.config, "alpha")
     assert asyncio.run(go()) == ["alpha:latest"]
+
+
+@pytest.mark.parametrize("api", ["strata", "basalt"])
+def test_unload_waits_for_a_request_that_is_still_winding_down(api):
+    fake = Fake(api, busy=2)
+    _, info = run(fake)
+    assert info.splitlines()[0].endswith("| unloaded") and not fake.loaded
+
+
+def test_server_that_stays_busy_is_reported(monkeypatch):
+    monkeypatch.setattr(llm, "UNLOAD_WAIT_S", 0.5)
+    reply, info = run(Fake("basalt", busy=99))
+    assert reply.text == "a red fox" and "NOT unloaded" in info and "busy" in info
+
+
+def test_strata_image_generator_is_not_a_chat_model():
+    painter = {"id": "painter", "status": {"value": "loaded"}, "architecture": {"output_modalities": ["image"]}}
+    plain = {"id": "gamma", "architecture": "llama"}
+    fake = Fake("strata", loaded=["alpha"], more_entries=[painter, plain])
+
+    async def go():
+        async with fake:
+            return (await llm.fetch_status(fake.config)).models, await llm.unload_now(fake.config)
+    assert asyncio.run(go()) == (["alpha", "beta", "gamma"], ["alpha"])
 
 
 def test_unload_all():
@@ -200,10 +224,38 @@ HARMONY = "<|channel|>analysis<|message|>hmm<|end|><|start|>assistant<|channel|>
     "analysishmmassistantfinalfox",
     "to=self<|message|>hmm<|eom|><|start|>assistant to=user<|message|>fox<|eot|>",
     " to=self<|message|>hmm to=user<|message|>fox",
+    "<|begin_of_thought|>hmm<|end_of_thought|>\n<|begin_of_solution|>fox<|end_of_solution|>",
+    "hmm\n[BEGIN FINAL RESPONSE]\nfox\n[END FINAL RESPONSE]",
+    # Closing tags the model repeated.
+    "<think>hmm</think>\n</think>\nfox", "hmm</think></think>fox", "hmm</think>fox</think>",
+    "<think>hmm</think>fox</think></think>", "hmm</think>fox</think>\n</think><|im_end|>",
 ])
 def test_every_known_thinking_format_is_split(text):
     answer, thoughts = llm.split_thinking(text)
     assert (answer, thoughts.removeprefix("thought\n")) == ("fox", "hmm")
+
+
+@pytest.mark.parametrize("text", [
+    "<think>a<think>b</think>c</think>fox", "a</think>c</think>fox", "<think>a</think>c</think>fox</think>",
+])
+def test_nested_thinking_does_not_leak(text):
+    answer, thoughts = llm.split_thinking(text)
+    assert answer == "fox" and "c" in thoughts
+
+
+XML = "<reason>red</reason><score>5</score>"
+
+
+@pytest.mark.parametrize("text", ["<think>hmm</think>" + XML, "<reasoning>hmm</reasoning>" + XML,
+                                  HARMONY.replace("fox", XML), "hmm</reasoning>" + XML])
+def test_xml_answer_after_thinking_keeps_its_own_tags(text):
+    assert llm.split_thinking(text) == (XML, "hmm")
+
+
+@pytest.mark.parametrize("content, answer", [(XML, XML), ("fox</think>", "fox"), ("<answer>fox</answer>",) * 2])
+def test_answer_survives_when_the_server_split_the_thinking(content, answer):
+    reply, _ = run(Fake("generic", events=[{"reasoning_content": "hmm"}, {"content": content}, "stop"]))
+    assert (reply.thinking, reply.text) == ("hmm", answer)
 
 
 def test_several_thinking_blocks():
@@ -212,7 +264,7 @@ def test_several_thinking_blocks():
 
 @pytest.mark.parametrize("text", [
     "a red fox", "Use the <think> tag to mark thoughts.", '{"reason": "it is a fox"}', "A final analysis of the fox",
-    "<answer>fox</answer>", "<item><reason>red</reason></item>", "Here is my response: a fox", "I thought\nof a fox",
+    "<answer>fox</answer>", "<item><reason>red</reason></item>", "Here is my response: a fox", "I thought\nof a fox", "Here's my thought process: a fox is red",
     "<response><thought>x</thought></response>", "Write to=self in the header", "1 < 2 and [THINK] big",
 ])
 def test_ordinary_answers_are_left_alone(text):
@@ -221,14 +273,16 @@ def test_ordinary_answers_are_left_alone(text):
 
 @pytest.mark.parametrize("text", [
     "<think>hmm", "[THINK]hmm", "<|channel>thought\nhmm", "<|channel|>analysis<|message|>hmm", "<reasoning>hmm",
-    "to=self<|message|>hmm", "Here is my thought process: hmm", "hmm</think>",
+    "to=self<|message|>hmm", "hmm</think>",
 ])
 def test_cut_off_thoughts_are_never_the_answer(text):
     assert llm.split_thinking(text) == ("", "hmm")
 
 
 @pytest.mark.parametrize("text", ["<think>a</think>" + "<think>" * 20000, "[THINK]a[/THINK]b" + "[THINK]" * 20000,
-                                  "<think>" * 20000, "<|end|>" * 20000 + "x", "x" + "<|end|>" * 20000, "to=self " * 20000])
+                                  "<think>" * 20000, "<|end|>" * 20000 + "x", "x" + "<|end|>" * 20000, "to=self " * 20000,
+                                  "x" + "</think>" * 20000, "<|message|><|channel|>" + "a" * 20000,
+                                  "</think:" * 20000])
 def test_a_model_stuck_in_a_loop_cannot_hang_comfyui(text):
     started = time.monotonic()
     llm.split_thinking(text)

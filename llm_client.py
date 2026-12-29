@@ -21,6 +21,8 @@ API_LABELS = {
     "ollama": "Ollama",
     "llamacpp": "llama.cpp",
     "llamaswap": "llama-swap",
+    "strata": "Strata",
+    "basalt": "Basalt",
     "generic": "OpenAI-compatible",
 }
 DEFAULT_SERVERS = [
@@ -195,6 +197,11 @@ async def get_status(session, server):
     if code != 200 or not isinstance(entries, list):
         raise LLMError(f"'{server['name']}' answered, but not with a model list (HTTP {code}). Check its address.")
     entries = [e for e in entries if isinstance(e, dict) and e.get("id") and isinstance(e["id"], str)]
+    # Image generators in the list cannot chat, and Strata reports its own as loaded for ever.
+    entries = [e for e in entries if not isinstance(e.get("architecture"), dict)
+               or "text" in (e["architecture"].get("output_modalities") or ["text"])]
+    states = {e["id"]: e["status"].get("value") for e in entries if isinstance(e.get("status"), dict)}
+    busy = [m for m, state in states.items() if state in ("loaded", "loading", "sleeping")]
     status = Status(models=[e["id"] for e in entries if "embed" not in e["id"].lower()])
 
     # LM Studio answers 200 with an error body on unknown routes, so look at the content, not the code.
@@ -204,6 +211,9 @@ async def get_status(session, server):
         # "stopping" still holds the memory, so it counts as loaded.
         gone = not health["model"] or health["state"] in ("idle", "failed")
         status.loaded = [] if gone else [health["model"]]
+    elif health.get("service") in ("strata", "basalt"):  # PolyStrata and Caldera are forks and say the same
+        status.api = health["service"]
+        status.loaded = busy
     elif isinstance(version.get("version"), str):
         status.api = "ollama"
         _, ps = await _call(session, "GET", root + "/api/ps")
@@ -218,10 +228,9 @@ async def get_status(session, server):
     elif isinstance(running.get("running"), list):
         status.api = "llamaswap"
         status.loaded = [m["model"] for m in running["running"] if m.get("state") != "stopped"]
-    elif any(isinstance(e.get("status"), dict) and "value" in e["status"] for e in entries):
+    elif any(states.values()):
         status.api = "llamacpp"
-        busy = ("loaded", "loading", "sleeping")
-        status.loaded = [e["id"] for e in entries if (e.get("status") or {}).get("value") in busy]
+        status.loaded = busy
     return status
 
 
@@ -236,8 +245,13 @@ async def unload(session, server, model=None):
     targets = [m for m in status.loaded if model is None or _key(m) == _key(model)]
     if not targets:
         return []
+    deadline = time.monotonic() + UNLOAD_WAIT_S
     for target in targets:
-        await _send_unload(session, server, status, target)
+        # False: Strata and Basalt refuse while a request, such as the one just cancelled, is still winding down.
+        while not await _send_unload(session, server, status, target):
+            if time.monotonic() > deadline:
+                raise LLMError(f"'{server['name']}' is still busy with a request, so the model stays loaded.")
+            await asyncio.sleep(0.25)
     deadline = time.monotonic() + UNLOAD_WAIT_S
     while time.monotonic() < deadline:
         status = await get_status(session, server)
@@ -248,6 +262,7 @@ async def unload(session, server, model=None):
 
 
 async def _send_unload(session, server, status, model):
+    """Return whether the server took the command; False means it is busy and worth asking again."""
     root = "{0.scheme}://{0.netloc}".format(urlsplit(server["url"]))
     wait = UNLOAD_WAIT_S
     if status.api == "lmstudio":
@@ -262,7 +277,9 @@ async def _send_unload(session, server, status, model):
         code, data = await _call(session, "POST", root + "/api/generate", {"model": model, "keep_alive": 0}, wait)
     elif status.api == "llamaswap":
         code, data = await _call(session, "POST", f"{root}/api/models/unload/{quote(model)}", {}, wait)
-    else:  # Infernix speaks llama.cpp's route; wait=1 makes llama.cpp answer once the memory is free
+    elif status.api == "strata":  # holds one model, which get_status just named
+        code, data = await _call(session, "POST", root + "/unload", {}, wait)
+    else:  # Infernix and Basalt speak llama.cpp's route; wait=1 makes llama.cpp answer once the memory is free
         code, data = await _call(session, "POST", root + "/models/unload?wait=1", {"model": model}, wait)
         if status.api == "infernix" and code == 404:
             # Off by default in Infernix. Its launcher's own route always answers this computer, but it unloads
@@ -272,8 +289,9 @@ async def _send_unload(session, server, status, model):
                 raise LLMError(
                     "Infernix refused the unload. In its launcher, turn on Settings > Launcher server > llama.cpp endpoints."
                 )
-    if code != 200:
+    if code not in (200, 409):
         raise LLMError(f"'{server['name']}' could not unload the model. {_error_text(code, json.dumps(data))}")
+    return code == 200
 
 
 # --- Chat ----------------------------------------------------------------------------
@@ -357,7 +375,7 @@ def fit_body(body, api):
     """Return the body as this kind of server understands it, and the names of the settings it does not have."""
     missing = sorted(IGNORED_FIELDS.get(api, set()) & body.keys())
     body = {k: v for k, v in body.items() if k not in missing}
-    if api == "generic" and "repeat_penalty" in body:  # vLLM and OpenRouter call it repetition_penalty
+    if api in ("generic", "basalt") and "repeat_penalty" in body:  # vLLM, OpenRouter and Basalt call it repetition_penalty
         body = {"repetition_penalty": body["repeat_penalty"], **body}
     if api == "lmstudio" and body.get("response_format") == {"type": "json_object"}:  # refused with HTTP 400
         any_object = {"name": "answer", "schema": {"type": "object"}}
@@ -459,35 +477,44 @@ def _part_text(parts):
 
 # Most servers move thoughts to their own field. When one does not know the model, they arrive inside the answer.
 # Formats checked on 2026-12-28 against the reasoning parsers of vLLM and llama.cpp.
-_THINK = r"(?:seed:|mm:|ifm\|)?think(?:ing|_fast|_faster)?(?::[^\s>]+)?"  # Seed, MiniMax, K2 and Hunyuan variants
+_THINK = r"(?:seed:|mm:|ifm\|)?think(?:ing|_fast|_faster)?(?::[^\s<>]+)?"  # Seed, MiniMax, K2 and Hunyuan variants
 _FORMATS = [[re.compile(p, re.I | re.S) for p in (a, a.removeprefix(r"\A"), b, f"(?:{a})(.*?)(?:{b})")] for a, b in [
     (rf"<{_THINK}>", rf"</{_THINK}>"),  # DeepSeek, Qwen, GLM, Nemotron and most others
     (r"\[THINK\]", r"\[/THINK\]"),  # Mistral
     (r"<\|channel>(?:thought\b)?", r"<channel\|>"),  # Gemma 4
     (r"<\|START_THINKING\|>", r"<\|END_THINKING\|>"),  # Cohere
+    (r"<\|begin_of_thought\|>", r"<\|end_of_thought\|>"),  # OpenThinker, Sky-T1
     ("\u25c1think\u25b7", "\u25c1/think\u25b7"),  # Kimi VL
     (r"<\|open\|>\s*think\s*<\|sep\|>", r"<\|close\|>\s*think\s*<\|sep\|>"),  # Kimi K3
     (r"<\|channel\|>(?:analysis|commentary)<\|message\|>", r"<\|end\|>"),  # gpt-oss with its headers lost
+    (r"(?!)", r"\[BEGIN FINAL RESPONSE\]"),  # Apriel: its opening line is ordinary English, so only the end counts
     # Ordinary words, which an answer in XML may use too, so these count only at the very start.
     (r"\A<(?:thought|reasoning|reason)>", r"</(?:thought|reasoning|reason)>"),
 ]]
-_GRANITE = re.compile(r"Here(?:'s| is) my thought process:(.*?)(?:Here(?:'s| is) my response:(.*)|\Z)", re.S)
+# Both sentences are needed: an answer may start with the first one.
+_GRANITE = re.compile(r"Here(?:'s| is) my thought process:(.*?)Here(?:'s| is) my response:(.*)", re.S)
 # gpt-oss writes <|channel|>analysis<|message|>..., Muse writes to=self<|message|>...
+# The \b after the channel name keeps a very long name from taking quadratic time.
 _MESSAGE = re.compile(
-    r"(?:<\|channel\|>\s*(\w+)[^<]*(?:<\|constrain\|>[^<]*)?|\b(to=\w+)\s*)?<\|message\|>(.*?)"
+    r"(?:<\|channel\|>\s*(\w+)\b[^<]*(?:<\|constrain\|>[^<]*)?|\b(to=\w+)\s*)?<\|message\|>(.*?)"
     r"(?=<\|(?:end|eom|eot|return|call|start|channel)\|>|\bto=\w+\s*<\|message\|>|\Z)", re.S)
 _ANSWER_CHANNELS = {"final", "to=user", "to=commentary", ""}
-_END_TOKEN = re.compile(r"(?:<\|(?:end|eom|eot|eot_id|return|call|im_end|endoftext)\|>|<turn\|>|<eos>)\Z")
+_END_TOKEN = re.compile(r"(?:<\|(?:end|eom|eot|eot_id|return|call|im_end|endoftext)\|>|<turn\|>|<eos>)\s*\Z")
 _ANSWER_MARKERS = re.compile(
-    r"<\|(?:START_RESPONSE|END_RESPONSE|begin_of_box|end_of_box)\|>"
-    r"|<\|(?:open|close)\|>\s*(?:response|message)\s*<\|sep\|>")
+    r"<\|(?:START_RESPONSE|END_RESPONSE|begin_of_box|end_of_box|begin_of_solution|end_of_solution)\|>"
+    r"|<\|(?:open|close)\|>\s*(?:response|message)\s*<\|sep\|>|\[END FINAL RESPONSE\]")
 
 
-def split_thinking(text):
-    """Return (answer, thoughts). The answer is empty when the model never got past thinking."""
+def split_thinking(text, already_split=False):
+    """Return (answer, thoughts). The answer is empty when the model never got past thinking.
+
+    already_split: the server took thoughts out itself, so only leftovers can be in the text.
+    """
     text = text.strip()
-    while token := _END_TOKEN.search(text[-20:]):
-        text = text[:-len(token[0])].rstrip()
+    end = len(text)
+    while token := _END_TOKEN.search(text, max(0, end - 20), end):
+        end = token.start()
+    text = text[:end].rstrip()
     thoughts, found = [], False
     if messages := list(_MESSAGE.finditer(text)):
         thoughts = [re.sub(r"<\|\w+\|>(?:assistant)?", "", text[:messages[0].start()])]
@@ -501,21 +528,33 @@ def split_thinking(text):
     elif lost := re.fullmatch(r"analysis(.*?)assistantfinal(.*)", text, re.S):  # gpt-oss, markers removed
         thoughts, text = [lost[1]], lost[2].strip()
     elif granite := _GRANITE.fullmatch(text):
-        thoughts, text = [granite[1]], (granite[2] or "").strip()
+        thoughts, text = [granite[1]], granite[2].strip()
+    already_split = already_split or bool(thoughts)
     for opening, opening_anywhere, closing, block in _FORMATS:
-        end = closing.search(text)
-        if end and not opening_anywhere.search(text[:end.start()]):
-            # The chat template had already opened the block, so only the closing tag is in the answer.
-            thoughts.append(text[:end.start()])
-            text, found = text[end.end():].strip(), True
-        elif end:
+        if already_split and opening.pattern.startswith(r"\A"):
+            continue  # the thinking is out already, so these ordinary words are the answer's own
+        blocks, ends = [], list(closing.finditer(text))
+        if ends:
             # Search only up to the last closing tag: every opening tag after it would be a slow search for nothing.
-            *_, last = closing.finditer(text)
-            head, tail = text[:last.end()], text[last.end():]
+            head, tail = text[:ends[-1].end()], text[ends[-1].end():]
             if blocks := block.findall(head):
                 thoughts += blocks
-                text, found = (block.sub("", head) + tail).strip(), True
-        if start := opening.match(text):  # never closed: cut off while thinking
+                text = (block.sub("", head) + tail).strip()
+                already_split, ends = True, list(closing.finditer(text))
+                found = True
+        if ends and (still_open := opening_anywhere.search(text)):
+            ends = [e for e in ends if e.end() <= still_open.start()]  # the later ones belong to the answer
+        if ends:
+            # Closing tags on their own: the chat template had already opened the block, or the model nested or
+            # repeated its tags. Those after the answer mean nothing; everything before the last other one is thinking.
+            stop = len(text)
+            while ends and not text[ends[-1].end():stop].strip():
+                stop = ends.pop().start()
+            cut = ends[-1].end() if ends else 0 if already_split else stop
+            thoughts.append(closing.sub("\n", text[:cut]))
+            text = text[cut:stop].strip()
+            already_split = found = True
+        if (start := opening.match(text)) and not closing.search(text, start.end()):  # cut off while thinking
             thoughts.append(text[start.end():])
             text = ""
     text = _ANSWER_MARKERS.sub("", text).strip()
@@ -542,7 +581,7 @@ def tidy_tags(text):
 
 
 def _finish(reply):
-    reply.text, leaked = split_thinking(reply.text)
+    reply.text, leaked = split_thinking(reply.text, already_split=bool(reply.thinking.strip()))
     reply.thinking += leaked
     if not reply.text:
         if reply.finish == "length":

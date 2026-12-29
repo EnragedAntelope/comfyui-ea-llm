@@ -1,5 +1,5 @@
 """Small stand-ins for each server. Shapes were copied on 2026-12-28 from live LM Studio and Infernix launchers,
-and from the Ollama docs and the llama.cpp and llama-swap sources."""
+and from the Ollama docs and the llama.cpp, llama-swap, Strata and Basalt sources."""
 
 import asyncio
 import json
@@ -13,6 +13,7 @@ class Fake:
         self.api, self.models, self.loaded, self.options = api, list(models), set(loaded), options
         self.requests = []  # (path, body, headers)
         self.unload_ignored = False
+        self.busy = options.get("busy", 0)  # how many unloads to refuse first
 
     async def __aenter__(self):
         app = web.Application()
@@ -39,7 +40,8 @@ class Fake:
         if self.options.get("key") and request.headers.get("Authorization") != f"Bearer {self.options['key']}":
             return web.json_response({"error": {"message": "Incorrect API key provided"}}, status=401)
         if request.path == "/v1/models":
-            return web.json_response({"object": "list", "data": [self.entry(m) for m in self.models]})
+            return web.json_response({"object": "list", "data": [
+                *map(self.entry, self.models), *self.options.get("more_entries", [])]})
         if request.path == "/v1/chat/completions":
             return await self.chat(request, body)
         answer = getattr(self, self.api)(request, body)
@@ -51,7 +53,7 @@ class Fake:
 
     def entry(self, model):
         entry = {"id": model, "object": "model"}
-        if self.api in ("infernix", "llamacpp", "llamaswap"):
+        if self.api in ("infernix", "llamacpp", "llamaswap", "strata", "basalt"):
             entry["status"] = {"value": "loaded" if model in self.loaded else "unloaded"}
         return entry
 
@@ -106,12 +108,27 @@ class Fake:
             self.drop(request.path.removeprefix("/api/models/unload/"))
             return web.Response(text="OK")
 
+    def strata(self, request, body, route="/unload"):
+        if request.path == "/health":
+            return web.json_response({"status": "ok", "model": self.models[0], "loaded": bool(self.loaded),
+                                      "service": self.api})
+        if request.path == route:
+            if self.busy:
+                self.busy -= 1
+                return web.json_response({"status": "busy"}, status=409)
+            for model in [body["model"]] if "model" in body else list(self.loaded):
+                self.drop(model)
+            return web.json_response({"status": "unloaded"})
+
+    def basalt(self, request, body):
+        return self.strata(request, body, "/models/unload")
+
     async def chat(self, request, body):
         if self.options.get("no_effort_none") and body.get("reasoning_effort") == "none":
             return web.json_response({"error": {"message": "reasoning cannot be disabled"}}, status=400)
         if self.options.get("redirect"):
             return web.Response(status=307, headers={"Location": self.options["redirect"]})
-        if self.api == "infernix":
+        if self.api in ("infernix", "strata"):
             self.loaded.clear()  # holds one model at a time
         self.loaded.add(body["model"])
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
