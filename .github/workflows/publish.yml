@@ -1,0 +1,33 @@
+name: Publish to Comfy registry
+on:
+  workflow_dispatch: # publishes the current version, for a first release or a missed one
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository_owner == 'EnragedAntelope' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Has the version changed?
+        id: version
+        run: |
+          version() { python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])'; }
+          new=$(version < pyproject.toml)
+          old=$(git show HEAD^:pyproject.toml 2>/dev/null | version 2>/dev/null || echo none)
+          echo "$old -> $new"
+          if [ "$old" != "$new" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.version.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: Comfy-Org/publish-node-action@d2366e7abb6ab16f3bb03e3520ae25c8cf749bc9 # main; the 1.0.1 tag breaks with current comfy-cli
+        with:
+          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+          skip_checkout: "true"
