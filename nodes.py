@@ -25,22 +25,39 @@ _PROMPT_RULES = (
     "instead of naming moods. State what is there, never what is absent. "
     "Reply with the prompt text only: no title, no notes, no quotation marks, no markdown."
 )
+_TAG_RULES = (
+    "Write 20 to 40 short Danbooru-style tags in lowercase: no sentences and no repeats. Use spaces inside a tag, not "
+    "underscores, and put a comma after every tag. Order: number of people or main subject, named characters, appearance, clothing, pose "
+    "and expression, setting, light, framing, medium. Add no quality, score or rating tags unless the user gave them. "
+    "Reply with the tags only, on one line, in the form: tag one, tag two, tag three. "
+    "No title, no notes, no quotation marks, no markdown."
+)
 TASKS = {
-    "Enhance image prompt": (
+    "Enhance image prompt (prose)": (
         "You write prompts for text-to-image models. Rewrite the user's idea as one flowing paragraph of 80 to 180 "
         "words. Keep every subject, count, name, colour and quoted text the user gave, and put the main subject first. "
         "Add what they left open: pose and expression, clothing or surface detail, setting, light direction and "
         "quality, framing and viewpoint, and the medium if they named one. " + _PROMPT_RULES
     ),
-    "Enhance video prompt": (
+    "Enhance image prompt (tags)": (
+        "You write prompts for text-to-image models that were trained on tags. Turn the user's idea into tags. Keep "
+        "every subject, count, name and colour the user gave. Copy a tag the user put in parentheses with a number "
+        "exactly as written, parentheses included, and never add such numbers yourself. "
+        "Add fitting tags for what they left open. " + _TAG_RULES
+    ),
+    "Enhance video prompt (prose)": (
         "You write prompts for text-to-video models. Rewrite the user's idea as one paragraph of 80 to 180 words "
         "covering a single continuous shot. Keep everything the user gave. Say what moves, in what order and how "
         "fast, then the camera movement, then the setting and light. " + _PROMPT_RULES
     ),
-    "Describe image as prompt": (
+    "Describe image (prose)": (
         "Look at the image and write one paragraph of 80 to 180 words that a text-to-image model could use to "
         "recreate it: subject, pose, clothing, setting, light, colours, framing and medium. If the user adds a "
         "request, apply it. " + _PROMPT_RULES
+    ),
+    "Describe image (tags)": (
+        "Look at the image and list the tags a text-to-image model could use to recreate it. Tag only what is "
+        "visible. If the user adds a request, apply it. " + _TAG_RULES
     ),
     "Custom (instructions only)": "",
 }
@@ -118,7 +135,7 @@ class EALLMChat(io.ComfyNode):
             category=CATEGORY,
             description="Improve a prompt, describe an image or ask anything, using your own LLM server. "
                         "Loads the model when needed and can unload it as soon as the answer is in.",
-            search_aliases=["prompt enhancer", "image to prompt", "caption", "vlm", "local llm", "infernix", "lm studio",
+            search_aliases=["prompt enhancer", "image to prompt", "caption", "danbooru tags", "vlm", "local llm", "infernix", "lm studio",
                             "ollama", "llama.cpp", "llama-swap", "openai", "openrouter"],
             has_intermediate_output=True,
             inputs=[
@@ -126,7 +143,9 @@ class EALLMChat(io.ComfyNode):
                 io.String.Input("prompt", multiline=True, default="", placeholder="Your idea or question",
                                 dynamic_prompts=True, tooltip="What to send to the model."),
                 io.Combo.Input("task", options=list(TASKS), default=next(iter(TASKS)),
-                               tooltip="Built-in instructions for the model. Pick Custom to use only your own."),
+                               tooltip="Prose suits models that read sentences, such as Flux, Qwen-Image, Krea and video "
+                                       "models. Tags suit models trained on tags, such as Illustrious, NoobAI, Pony and "
+                                       "other anime SDXL models. Custom uses only your own instructions."),
                 io.String.Input("instructions", multiline=True, default="",
                                 placeholder="Extra instructions (optional)",
                                 tooltip="Added after the task's instructions, or used alone with the Custom task."),
@@ -208,6 +227,8 @@ class EALLMChat(io.ComfyNode):
         urls = _image_urls(images, max_image_side)
         if not prompt.strip() and not urls:
             raise llm.LLMError("The prompt is empty.")
+        if task.startswith("Describe") and not urls:  # the model would make an image up
+            raise llm.LLMError("Connect an image to describe, or pick another task.")
         body = llm.build_body(
             model, prompt, "\n\n".join(filter(None, [TASKS[task], instructions.strip()])), urls,
             thinking, temperature, max_tokens, seed, top_p, top_k, min_p, presence_penalty, frequency_penalty,
@@ -223,6 +244,8 @@ class EALLMChat(io.ComfyNode):
         except llm.Cancelled:
             mm.throw_exception_if_processing_interrupted()
             raise
+        if task.endswith("(tags)") and output_format == "text":
+            reply.text = llm.tidy_tags(reply.text)
         # A JSON string, because ComfyUI's job list counts every dict here as an output file.
         shown = json.dumps({"text": reply.text, "info": info})
         return io.NodeOutput(reply.text, reply.thinking, info, ui={"ea_llm": [shown]})

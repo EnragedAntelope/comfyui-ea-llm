@@ -252,7 +252,7 @@
       ],
       "widgets_values": [
         "",
-        "Enhance image prompt",
+        "Enhance image prompt (prose)",
         "",
         "localhost:1234",
         "(pick a model)",
@@ -276,7 +276,7 @@
       ],
       "widgets_values_named": {
         "prompt": "",
-        "task": "Enhance image prompt",
+        "task": "Enhance image prompt (prose)",
         "instructions": "",
         "server": "localhost:1234",
         "model": "(pick a model)",

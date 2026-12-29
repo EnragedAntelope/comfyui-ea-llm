@@ -227,7 +227,8 @@ def test_cut_off_thoughts_are_never_the_answer(text):
     assert llm.split_thinking(text) == ("", "hmm")
 
 
-@pytest.mark.parametrize("text", ["<think>" * 20000, "<|end|>" * 20000 + "x", "x" + "<|end|>" * 20000, "to=self " * 20000])
+@pytest.mark.parametrize("text", ["<think>a</think>" + "<think>" * 20000, "[THINK]a[/THINK]b" + "[THINK]" * 20000,
+                                  "<think>" * 20000, "<|end|>" * 20000 + "x", "x" + "<|end|>" * 20000, "to=self " * 20000])
 def test_a_model_stuck_in_a_loop_cannot_hang_comfyui(text):
     started = time.monotonic()
     llm.split_thinking(text)
@@ -394,3 +395,55 @@ def test_run_sync_works_inside_a_running_loop():
     async def outer():
         return llm.run_sync(asyncio.sleep(0, "ok"))
     assert asyncio.run(outer()) == "ok"
+
+
+@pytest.mark.parametrize("events", [[["x"]], [{"content": 5}, "stop"], [{"content": ["a"]}, "stop"]])
+def test_answers_in_an_unknown_form_fail_clearly_and_still_unload(events):
+    async def go():
+        async with Fake("lmstudio", events=events) as fake:
+            with pytest.raises(llm.LLMError, match="does not know"):
+                await llm.run_chat(fake.config, llm.build_body("alpha", "hi"), True)
+            assert not fake.loaded
+    asyncio.run(go())
+
+
+def test_report_only_names_text_from_extra_params():
+    async def go():
+        async with Fake("lmstudio") as fake:
+            body = llm.build_body("alpha", "hi", extra_params='{"stop": ["secret"], "user": "secret", "top_a": 0.2}')
+            return (await llm.run_chat(fake.config, body, True))[1]
+    info = asyncio.run(go())
+    assert "secret" not in info and '"stop": "(set)"' in info and '"top_a": 0.2' in info
+
+
+def test_comfy_vram_is_left_alone_for_a_cloud_server(monkeypatch):
+    async def status(session, server):
+        return llm.Status(models=["alpha"])
+
+    async def chat(session, server, body):
+        return llm.Reply(text="ok")
+    monkeypatch.setattr(llm, "get_status", status)
+    monkeypatch.setattr(llm, "chat", chat)
+    freed = []
+    for url in ("https://example.com/v1", "http://192.168.1.20:1234/v1"):
+        server = {"name": "s", "url": url}
+        asyncio.run(llm.run_chat(server, llm.build_body("alpha", "hi"), True, before_load=lambda u=url: freed.append(u)))
+    assert freed == ["http://192.168.1.20:1234/v1"]
+
+
+@pytest.mark.parametrize("given, tidy", [
+    ("a cat, A cat, hat,\nhat, , sky.", "a cat, hat, sky"),
+    ("saber (fate), red scarf:1.2, (tea, cup:1.3), (cat)", r"saber \(fate\), (red scarf:1.2), (tea, cup:1.3), (cat)"),
+    (r"saber \(fate\), 16:9, ratio 1:1.5, :), sky (blue", r"saber \(fate\), 16:9, ratio 1:1.5, :), sky (blue"),
+    (", ".join(f"t{i}" for i in range(500)), ", ".join(f"t{i}" for i in range(llm.MAX_TAGS))),
+])
+def test_tidy_tags(given, tidy):
+    assert llm.tidy_tags(given) == tidy
+    assert llm.tidy_tags(tidy) == tidy
+
+
+@pytest.mark.parametrize("text", ["(" * 50000, "(a" * 50000, "\\" * 50001, "a:1." * 50000, " (" * 50000, "a " * 50000 + "("])
+def test_tidy_tags_is_fast_on_nonsense(text):
+    started = time.monotonic()
+    llm.tidy_tags(text)
+    assert time.monotonic() - started < 2

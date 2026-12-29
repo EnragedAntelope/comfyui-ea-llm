@@ -14,6 +14,8 @@ Repository = "https://github.com/EnragedAntelope/comfyui-ea-llm"
 PublisherId = "enragedantelope"
 DisplayName = "EA LLM"
 requires-comfyui = ">=0.19.0"
+Icon = "https://raw.githubusercontent.com/EnragedAntelope/comfyui-ea-llm/main/docs/icon.png"
+Banner = "https://raw.githubusercontent.com/EnragedAntelope/comfyui-ea-llm/main/docs/banner.png"
 
 [tool.ruff]
 line-length = 120

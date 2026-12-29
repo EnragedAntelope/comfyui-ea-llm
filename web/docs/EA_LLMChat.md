@@ -2,9 +2,10 @@
 
 Sends your prompt to an LLM server and returns the answer. The model loads when needed and is unloaded afterwards.
 
-1. Pick a **server**. The list shows its type, or "no answer" if it is off. If yours is missing, press **+ Server**.
-2. Pick a **model**. If the list is empty, start the server and press **Refresh**.
-3. Type an idea in **prompt**, or connect an image and choose *Describe image as prompt*.
+1. Check the **server**. A new node picks one that answers. The list shows its type, or "no answer" if it is off. If yours is missing, press **+ Server**.
+2. Pick a **model**. If only one is offered or loaded, it is chosen already. If the list is empty, start the server and press **Refresh**.
+3. Pick a **task**: *prose* for Flux, Qwen-Image, Krea and video models, *tags* for Illustrious, Pony and other anime
+   SDXL models. Then type an idea in **prompt**, or connect an image for a *Describe image* task.
 4. Connect **text** to your text encoder and run.
 
 The **info** output is a run report for troubleshooting: time, tokens per second, free VRAM and RAM, and settings.

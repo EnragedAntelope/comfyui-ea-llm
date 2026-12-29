@@ -23,7 +23,14 @@ def refuse_reason(request):
 
 
 def _is_this_computer(request):
+    # Behind a proxy or tunnel on this computer, every visitor seems to be local.
+    if any(h in request.headers for h in ("Forwarded", "X-Forwarded-For", "X-Real-IP")):
+        return False
     try:
+        # A web page can point its own domain name at this computer, so the name in the address bar counts too.
+        host = urlsplit("//" + request.headers.get("Host", "")).hostname or ""
+        if host != "localhost" and not ipaddress.ip_address(host).is_loopback:
+            return False
         return ipaddress.ip_address(request.remote or "").is_loopback
     except ValueError:
         return False
@@ -74,7 +81,9 @@ def register(routes, servers_file):
     async def add(request, body):
         # Otherwise anyone who can open a shared ComfyUI could point it at other machines on this network.
         if not _is_this_computer(request):
-            raise llm.LLMError("Servers can only be added from the computer ComfyUI runs on.")
+            raise llm.LLMError(
+                "Servers can only be added from the computer ComfyUI runs on, at http://localhost or http://127.0.0.1. "
+                "Or edit ComfyUI/user/__ea_llm/servers.json there; see docs/guide.md.")
         llm.add_server(servers_file, body.get("name", ""), body.get("url", ""))
         return {"servers": list(llm.load_servers(servers_file))}
 

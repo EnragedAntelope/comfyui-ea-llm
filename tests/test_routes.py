@@ -78,6 +78,17 @@ def test_add_server_only_from_this_computer(routes, tmp_path, monkeypatch):
     assert status == 400 and "only be added" in data["error"]
 
 
+@pytest.mark.parametrize("headers", [
+    {"X-Forwarded-For": "203.0.113.5"},  # a tunnel or reverse proxy on this computer
+    {"Forwarded": "for=203.0.113.5"},
+    {"Host": "evil.example:8188", "Origin": "http://evil.example:8188", "Sec-Fetch-Site": "same-origin"},  # DNS rebinding
+])
+def test_visitors_that_only_look_local_cannot_add_a_server(routes, tmp_path, headers):
+    status, data = call(routes, "/ea_llm/servers", {"url": "nas:1", "name": "x"}, tmp_path, headers)
+    assert status == 400 and "only be added" in data["error"]
+    assert not (tmp_path / "servers.json").exists()
+
+
 def test_errors_are_readable(routes, tmp_path):
     status, data = call(routes, "/ea_llm/models", {"server": "nope"}, tmp_path)
     assert status == 400 and "not set up" in data["error"]

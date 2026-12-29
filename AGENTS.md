@@ -9,11 +9,12 @@ _Last verified: 2026-12-28_
 
 - **Status:** first version, 0.1.0. Not in the ComfyUI registry.
 - **Works:** both nodes, the panel buttons, server types in the list, JSON output, detection and unload. Checked in a browser with Nodes 2.0 on and off, and
-  against real Infernix (Muse Glimmer NVFP4: text, image, unload, cancel during a load) and real LM Studio (text, repeat_penalty, JSON).
+  against real Infernix (Muse Glimmer NVFP4: text, image, JSON, unload, cancel during a load), real LM Studio (text, image, JSON,
+  repeat_penalty, cancel) and real Ollama 0.40.26 (text, image, JSON, cancel, both unload paths).
 - **In progress:** nothing.
-- **Known gaps:** Ollama, llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
+- **Known gaps:** llama.cpp and llama-swap are tested only against `tests/fakes.py`, not the real programs. No live
   text streaming on the node. KoboldCpp, text-generation-webui, TabbyAPI and vLLM have no unload support here. Context
-  length is not offered: only LM Studio takes it over its API. No publish workflow yet.
+  length is not offered: only LM Studio takes it over its API.
 - **Deep docs:** `docs/guide.md` (for users).
 
 ## Commands
@@ -54,17 +55,23 @@ Run `pytest tests`, not bare `pytest`: the root `__init__.py` needs ComfyUI, and
 - **Thinking is split again here** even when the server did it: servers miss formats they do not know. The list in
   `llm_client.py` follows vLLM's `vllm/reasoning` parsers; look there first for a new model. Tags that are ordinary words
   (`<reason>`) count only at the start, so XML answers survive. Keep the looping-model speed test: a lazy regex without a
-  closing tag took 17 s. Thoughts without any marker cannot be told from an answer and are left in.
+  closing tag took 17 s, and so did opening tags after the last closing one. Thoughts without any marker cannot be told from an answer and are left in.
 - **Server types are display labels** (`options.getOptionLabel` on the widget), never part of the saved value. `detect`
   contacts only private-network servers without an API key, so opening a workflow does not send keys around to fill a list.
+- **A node picks a server or model by itself only while nothing is chosen:** the model still says "(pick a model)", or an
+  Unload node is brand new. It never changes a choice, and never picks an internet server or one with a key.
+- **Publishing is skipped while the repo is private.** The registry would list a repo that nobody can open.
+- **Tag answers are cleaned in code (`tidy_tags`).** Small models repeat tags, never stop, and drop or misplace parentheses,
+  whatever the instructions say. Never put an example weight in the instructions: it shows up in answers.
 - **Free VRAM comes from the NVIDIA driver (NVML).** On Windows `torch.cuda.mem_get_info` ignores other programs, such as
   the LLM server. VRAM and RAM are reported only when the server runs on this computer.
 - **The run report must not hold the prompt, the answer, an address or a key.** Users paste it into issues; a test checks it.
+  Settings that are text or lists are only named, because `extra_params` can hold anything.
 - **EA LLM Unload lets the workflow go on if the server is off** (nothing to free) and stops it if an unload really fails.
 - **LoRA, context and memory settings stay out of the node.** Servers fix them at load time. On Infernix a named launcher
   configuration has its own model ID, so it is picked like any model. The node never writes to a server's settings.
 - **Security rules:** server addresses come only from `servers.json`, never from a workflow; adding one needs a request
-  from this computer; no redirects; keys only by environment variable name; routes return names, never addresses.
+  from this computer, with a local address in `Host` and no proxy header (DNS rebinding and tunnels look local); no redirects; keys only by environment variable name; routes return names, never addresses.
 - **Answers are never saved in the workflow.** The panel widget needs `serialize: false` in its options (queued prompt) and
   `serialize = false` on the widget (saved file).
 

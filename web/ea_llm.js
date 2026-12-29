@@ -4,6 +4,7 @@ import { api } from "../../scripts/api.js";
 const CHAT = "EA_LLMChat";
 const NODES = [CHAT, "EA_LLMUnload"];
 const PICK_MODEL = "(pick a model)"; // same text as PICK_MODEL in nodes.py
+const NO_ANSWER = "no answer"; // same text as in detect() in llm_client.py
 const PREVIEW_HEIGHT = 150;
 
 async function post(path, body) {
@@ -59,6 +60,22 @@ async function detect(fresh = false) {
     }
 }
 
+// A node nobody has set up yet moves to a server that answers. A choice the user made is never changed.
+async function pickServer(node, isUnset) {
+    const server = widget(node, "server");
+    const before = server.value;
+    await detect();
+    if (!isUnset() || server.value !== before) return;
+    const answers = (name) => kinds.get(name) && kinds.get(name) !== NO_ANSWER;
+    const chat = node.comfyClass !== CHAT && allNodes().find((n) => n.comfyClass === CHAT);
+    const wanted = chat ? widget(chat, "server").value : before;
+    const found = [wanted, ...server.options.values].find(answers);
+    if (!found || found === before) return;
+    server.value = found;
+    server.callback?.(found);
+    app.graph.setDirtyCanvas(true);
+}
+
 async function refresh(node, fresh = false) {
     const ui = node.eaLLM;
     const server = widget(node, "server").value;
@@ -80,6 +97,8 @@ async function refresh(node, fresh = false) {
     // A new array per node: the original is shared, and two nodes can use different servers.
     model.options.values = [...(known ? [] : [model.value]), ...(ids.length ? ids : [PICK_MODEL])];
     const loaded = data.models.filter((m) => m.loaded).map((m) => m.id);
+    const obvious = ids.length === 1 ? ids[0] : loaded.length === 1 ? loaded[0] : null;
+    if (model.value === PICK_MODEL && obvious) model.value = obvious;
     let text = loaded.length ? `loaded: ${loaded.join(", ")}` : "no model loaded";
     if (!data.can_unload) text = "ready (this server has no unload)";
     if (!known) text = `"${model.value}" is not on this server`;
@@ -176,12 +195,35 @@ function buildPanel(node) {
     dom.serialize = false; // and not in the saved workflow, so answers are never shared by accident
 }
 
+// Nodes 2.0 folds the advanced inputs away, but ComfyUI still counts their height and stretches the node.
+function ignoreFoldedInputs(node) {
+    const computeSize = node.computeSize;
+    node.computeSize = function () {
+        if (!window.LiteGraph.vueNodesMode) return computeSize.apply(this, arguments);
+        this.isWidgetRowVisible = (w) => !w.options?.advanced && Object.getPrototypeOf(this).isWidgetRowVisible.call(this, w);
+        try {
+            return computeSize.apply(this, arguments);
+        } finally {
+            delete this.isWidgetRowVisible;
+        }
+    };
+}
+
 app.registerExtension({
     name: "EA.LLM",
     nodeCreated(node) {
         if (!NODES.includes(node.comfyClass)) return;
-        setTimeout(detect, 0); // once the node is in the graph
-        if (node.comfyClass !== CHAT) return;
+        if (node.comfyClass !== CHAT) {
+            let saved = false; // from a workflow, a copy or undo: its server was chosen
+            const onConfigure = node.onConfigure;
+            node.onConfigure = function () {
+                saved = true;
+                return onConfigure?.apply(this, arguments);
+            };
+            setTimeout(() => pickServer(node, () => !saved), 0); // once the node is in the graph
+            return;
+        }
+        ignoreFoldedInputs(node);
         buildPanel(node);
 
         const server = widget(node, "server");
@@ -203,7 +245,10 @@ app.registerExtension({
         };
 
         // After this turn, so a node from a saved workflow has its own server and model by now.
-        setTimeout(() => refresh(node), 0);
+        setTimeout(() => {
+            refresh(node);
+            pickServer(node, () => widget(node, "model").value === PICK_MODEL);
+        }, 0);
         node.setSize([Math.max(node.size[0], 400), Math.max(node.size[1], node.computeSize()[1])]);
     },
 });

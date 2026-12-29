@@ -66,7 +66,7 @@ def normalize_url(url):
     if parts.scheme not in ("http", "https") or not host:
         raise LLMError("The server address must start with http:// or https://.")
     if parts.username or parts.password or parts.query or parts.fragment:
-        raise LLMError("Leave passwords and keys out of the server address. See 'API keys' in the README.")
+        raise LLMError("Leave passwords and keys out of the server address. See 'API keys' in docs/guide.md.")
     if parts.scheme == "http" and not _is_private(host):
         raise LLMError("Use https:// for a server on the internet, so prompts and keys are encrypted.")
     return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/') or '/v1'}"
@@ -190,11 +190,11 @@ async def get_status(session, server):
         raise listing
     code, data = listing
     if code in (401, 403):
-        raise LLMError(f"Server '{server['name']}' refused access (HTTP {code}). See 'API keys' in the README.")
+        raise LLMError(f"Server '{server['name']}' refused access (HTTP {code}). See 'API keys' in docs/guide.md.")
     entries = data.get("data") if isinstance(data, dict) else None
     if code != 200 or not isinstance(entries, list):
         raise LLMError(f"'{server['name']}' answered, but not with a model list (HTTP {code}). Check its address.")
-    entries = [e for e in entries if isinstance(e, dict) and e.get("id")]
+    entries = [e for e in entries if isinstance(e, dict) and e.get("id") and isinstance(e["id"], str)]
     status = Status(models=[e["id"] for e in entries if "embed" not in e["id"].lower()])
 
     # LM Studio answers 200 with an error body on unknown routes, so look at the content, not the code.
@@ -395,11 +395,15 @@ async def chat(session, server, body):
         raise LLMError(f"Lost the connection to '{server['name']}' ({type(e).__name__}).") from None
     except ValueError:
         raise LLMError(f"'{server['name']}' sent an answer that is not valid JSON.") from None
+    except (AttributeError, KeyError, TypeError):
+        raise LLMError(f"'{server['name']}' sent an answer in a form this node does not know.") from None
     if r.status == 400 and body.get("reasoning_effort") == "none" and re.search("reason|think", message, re.I):
         # Some models cannot switch thinking off. Let them think rather than fail the workflow.
         reply = await chat(session, server, {k: v for k, v in body.items() if k != "reasoning_effort"})
         reply.thinking_refused = True
         return reply
+    if key := session.headers.get("Authorization", "").removeprefix("Bearer "):
+        message = message.replace(key, "(key)")  # some servers quote the key they refuse
     raise LLMError(f"'{server['name']}' refused the request. {message}")
 
 
@@ -504,9 +508,13 @@ def split_thinking(text):
             # The chat template had already opened the block, so only the closing tag is in the answer.
             thoughts.append(text[:end.start()])
             text, found = text[end.end():].strip(), True
-        elif end and (blocks := block.findall(text)):  # without a closing tag this search is slow
-            thoughts += blocks
-            text, found = block.sub("", text).strip(), True
+        elif end:
+            # Search only up to the last closing tag: every opening tag after it would be a slow search for nothing.
+            *_, last = closing.finditer(text)
+            head, tail = text[:last.end()], text[last.end():]
+            if blocks := block.findall(head):
+                thoughts += blocks
+                text, found = (block.sub("", head) + tail).strip(), True
         if start := opening.match(text):  # never closed: cut off while thinking
             thoughts.append(text[start.end():])
             text = ""
@@ -514,6 +522,23 @@ def split_thinking(text):
     if found and (wrapped := re.fullmatch(r"<(answer|response)>(.*?)(?:</\1>)?", text, re.S)):  # Hunyuan, Ernie
         text = wrapped[2]
     return text.removeprefix("thought\n").strip(), "\n\n".join(t.strip() for t in thoughts if t.strip())
+
+
+_TAG = re.compile(r"(?:\\.|\([^()\n]*\)|[^,\n])+")  # commas inside parentheses do not split
+MAX_TAGS = 60
+
+
+def tidy_tags(text):
+    """Fix what small models get wrong in a tag list: repeats, endless lists, and parentheses, which ComfyUI reads."""
+    tags = {}
+    for tag in _TAG.findall(text):
+        tag = tag.strip().rstrip(".")
+        if re.fullmatch(r"[^():]*[^\W\d]:\d\.\d+", tag):  # a weight that lost its parentheses
+            tag = f"({tag})"
+        tag = re.sub(r"(?<=\w) \(([^():]+)\)\Z", r" \\(\1\\)", tag)  # saber (fate) is a name, not a weight
+        if tag:
+            tags.setdefault(tag.lower(), tag)
+    return ", ".join(list(tags.values())[:MAX_TAGS])
 
 
 def _finish(reply):
@@ -547,7 +572,7 @@ async def run_chat(server, body, unload_after, interrupted=lambda: False, before
         if status.models and _key(model) not in {_key(m) for m in [*status.models, *status.loaded]}:
             raise LLMError(f"'{server['name']}' has no model named '{model}'. Pick one from the list.")
         was_loaded = status.is_loaded(model)
-        if not was_loaded:
+        if not was_loaded and _is_private(urlsplit(server["url"]).hostname):  # a cloud server needs no room here
             before_load()
         if status.api == "lmstudio" and unload_after:
             # Backstop: a load that is cancelled halfway finishes later, when nobody is left to unload it.
@@ -624,7 +649,9 @@ def _details(server, status, body, was_loaded, reply, started, seconds, memory):
     lines.append(f"Sent: {sum(map(len, system))} characters of instructions, "
                  f"{sum(len(p.get('text', '')) for p in parts)} of prompt, {images} image(s)")
     settings = {k: v for k, v in body.items() if k not in PROTECTED_FIELDS | {"stream_options"}}
-    if _wants_json(body):  # the schema is the user's own text
+    # Text and lists can be the user's own words (a schema, stop words, anything from extra_params), so only name them.
+    settings = {k: v if isinstance(v, (int, float)) or k == "reasoning_effort" else "(set)" for k, v in settings.items()}
+    if _wants_json(body):
         settings["response_format"] = body["response_format"]["type"]
     lines.append(f"Settings sent: {json.dumps(settings)}")
     return lines
